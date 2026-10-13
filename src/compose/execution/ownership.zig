@@ -3,11 +3,13 @@ const std = @import("std");
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 
-pub const managed_label = "io.dockerz.managed";
-pub const project_label = "com.docker.compose.project";
-pub const service_label = "com.docker.compose.service";
-pub const network_label = "com.docker.compose.network";
-pub const hash_label = "com.dockerz.config-hash";
+pub const Labels = struct {
+    managed: []const u8 = "io.dockerz.managed",
+    project: []const u8 = "com.docker.compose.project",
+    service: []const u8 = "com.docker.compose.service",
+    network: []const u8 = "com.docker.compose.network",
+    hash: []const u8 = "com.dockerz.config-hash",
+};
 
 pub fn stringField(value: Value, key: []const u8) ?[]const u8 {
     if (value != .object) return null;
@@ -30,14 +32,18 @@ pub fn labelIs(
 }
 
 pub fn isOwned(
+    labels: Labels,
     value: ?Value,
     project: []const u8,
     kind: []const u8,
 ) bool {
-    return labelIs(value, managed_label, "true") and labelIs(value, project_label, project) and (stringField(value.?, kind) orelse return false).len != 0;
+    return labelIs(value, labels.managed, "true") and
+        labelIs(value, labels.project, project) and
+        (stringField(value.?, kind) orelse return false).len != 0;
 }
 
 pub fn setLabels(
+    labels: Labels,
     a: Allocator,
     project: []const u8,
     kind: []const u8,
@@ -46,33 +52,80 @@ pub fn setLabels(
 ) !Value {
     var result: Value = .{ .object = .empty };
 
-    try result.object.put(a, managed_label, .{ .string = "true" });
-    try result.object.put(a, project_label, .{ .string = project });
+    try result.object.put(a, labels.managed, .{ .string = "true" });
+    try result.object.put(a, labels.project, .{ .string = project });
     try result.object.put(a, kind, .{ .string = name });
-    try result.object.put(a, hash_label, .{ .string = hash });
+    try result.object.put(a, labels.hash, .{ .string = hash });
 
     return result;
 }
 
-test "ownership rejects other projects and resource kinds" {
+test "ownership uses configured keys and rejects foreign resources" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    var value = try setLabels(
+    const custom: Labels = .{
+        .managed = "example.managed",
+        .project = "example.project",
+        .service = "example.service",
+        .network = "example.network",
+        .hash = "example.hash",
+    };
+
+    for ([_]Labels{ .{}, custom }) |labels| {
+        var value = try setLabels(
+            labels,
+            a,
+            "demo",
+            labels.network,
+            "default",
+            "hash",
+        );
+
+        try std.testing.expect(
+            isOwned(labels, value, "demo", labels.network),
+        );
+        try std.testing.expect(
+            labelIs(value, labels.network, "default"),
+        );
+        try std.testing.expect(labelIs(value, labels.hash, "hash"));
+        try std.testing.expect(
+            !isOwned(labels, value, "other", labels.network),
+        );
+        try std.testing.expect(
+            !isOwned(labels, value, "demo", labels.service),
+        );
+        try std.testing.expect(
+            !isOwned(labels, null, "demo", labels.network),
+        );
+
+        try value.object.put(a, labels.network, .{ .string = "" });
+        try std.testing.expect(
+            !isOwned(labels, value, "demo", labels.network),
+        );
+
+        try value.object.put(a, labels.network, .{ .string = "default" });
+        try value.object.put(a, labels.managed, .{ .string = "false" });
+        try std.testing.expect(
+            !isOwned(labels, value, "demo", labels.network),
+        );
+    }
+
+    const value = try setLabels(
+        custom,
         a,
         "demo",
-        network_label,
-        "default",
+        custom.service,
+        "web",
         "hash",
     );
 
-    try std.testing.expect(isOwned(value, "demo", network_label));
-    try std.testing.expect(labelIs(value, network_label, "default"));
-    try std.testing.expect(!isOwned(value, "other", network_label));
-    try std.testing.expect(!isOwned(value, "demo", service_label));
-
-    try value.object.put(a, managed_label, .{ .string = "false" });
-
-    try std.testing.expect(!isOwned(value, "demo", network_label));
+    try std.testing.expect(
+        isOwned(custom, value, "demo", custom.service),
+    );
+    try std.testing.expect(
+        !isOwned(.{}, value, "demo", custom.service),
+    );
+    try std.testing.expect(value.object.get("io.dockerz.managed") == null);
 }

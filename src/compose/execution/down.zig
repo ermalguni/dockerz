@@ -7,10 +7,6 @@ const cleanup = @import("cleanup.zig");
 const ownership = @import("ownership.zig");
 
 const isOwned = ownership.isOwned;
-const project_label = ownership.project_label;
-const managed_label = ownership.managed_label;
-const service_label = ownership.service_label;
-const network_label = ownership.network_label;
 
 const removeContainer = cleanup.removeContainer;
 const removeNetwork = cleanup.removeNetwork;
@@ -41,17 +37,23 @@ fn destroy(
         return error.InvalidProjectName;
 
     const a = report.arena.allocator();
+    const labels = options.labels;
 
     const project_filter = try std.fmt.allocPrint(
         a,
         "{s}={s}",
-        .{ project_label, project_name },
+        .{ labels.project, project_name },
+    );
+    const managed_filter = try std.fmt.allocPrint(
+        a,
+        "{s}=true",
+        .{labels.managed},
     );
     const filters = try std.json.Stringify.valueAlloc(
         a,
         .{
             .label = [_][]const u8{
-                managed_label ++ "=true",
+                managed_filter,
                 project_filter,
             },
         },
@@ -82,7 +84,7 @@ fn destroy(
     var nn: usize = 0;
 
     for (container_list.value) |item| {
-        if (!isOwned(item.Labels, project_name, service_label))
+        if (!isOwned(labels, item.Labels, project_name, labels.service))
             continue;
 
         container_ids[nc] = try a.dupe(
@@ -93,7 +95,7 @@ fn destroy(
     }
 
     for (network_list.value) |item| {
-        if (!isOwned(item.Labels, project_name, network_label))
+        if (!isOwned(labels, item.Labels, project_name, labels.network))
             continue;
 
         network_ids[nn] = try a.dupe(

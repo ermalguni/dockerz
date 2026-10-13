@@ -19,9 +19,6 @@ const eq = ownership.eq;
 const isOwned = ownership.isOwned;
 const labelIs = ownership.labelIs;
 const stringField = ownership.stringField;
-const network_label = ownership.network_label;
-const hash_label = ownership.hash_label;
-const service_label = ownership.service_label;
 
 const ServicePlan = struct {
     name: []const u8,
@@ -72,6 +69,11 @@ fn apply(
 ) !void {
     try project.validate();
 
+    const labels = options.labels;
+    const network_label = labels.network;
+    const hash_label = labels.hash;
+    const service_label = labels.service;
+
     const a = report.arena.allocator();
 
     try report.cleanup_errors.ensureTotalCapacity(a, project.services.len + project.networks.len);
@@ -96,6 +98,7 @@ fn apply(
             });
 
             plan.labels = try setLabels(
+                labels,
                 a,
                 project.name,
                 network_label,
@@ -121,7 +124,7 @@ fn apply(
         if (!eq(network_value.Name, network.engine_name)) return error.NetworkNameCollision;
 
         if (network.configuration == .managed) {
-            if (!isOwned(network_value.Labels, project.name, network_label) or !isOwned(network_value.Labels, network_label, network.key)) {
+            if (!isOwned(labels, network_value.Labels, project.name, network_label) or !isOwned(labels, network_value.Labels, network_label, network.key)) {
                 return error.NetworkNameCollision;
             }
 
@@ -225,7 +228,7 @@ fn apply(
         const config = value.Config orelse
             return error.ContainerNameCollision;
 
-        if (!isOwned(config.Labels, project.name, service_label) or
+        if (!isOwned(labels, config.Labels, project.name, service_label) or
             !labelIs(config.Labels, service_label, service.name))
         {
             return error.ContainerNameCollision;

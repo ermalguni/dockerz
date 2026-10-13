@@ -51,6 +51,48 @@ TCP transport uses HTTP when `tls` is null and HTTPS when it is configured. An e
 
 With the pinned TLS dependency, use a DNS hostname matching the server certificate. An IP-SAN-only connection was observed to fail hostname validation. Server verification remains enabled by default.
 
+### Configurable ownership labels
+
+The Compose executor uses Docker labels to identify resources it manages and detect configuration changes. Configure label keys through `compose.ExecutionOptions.labels`; omitted fields retain their defaults.
+
+| Field     | Default key                  | Value                                                    |
+| --------- | ---------------------------- | -------------------------------------------------------- |
+| `managed` | `io.dockerz.managed`         | `"true"`                                                 |
+| `project` | `com.docker.compose.project` | Project name                                             |
+| `service` | `com.docker.compose.service` | Service name; applied to containers                      |
+| `network` | `com.docker.compose.network` | Logical Compose network key; applied to managed networks |
+| `hash`    | `com.dockerz.config-hash`    | Configuration hash                                       |
+
+For example, override the managed and configuration-hash keys while retaining the standard Compose keys:
+
+```zig
+const options: compose.ExecutionOptions = .{
+    .labels = .{
+        .managed = "com.example.managed",
+        .hash = "com.example.config-hash",
+    },
+};
+
+var report = executor.up(loaded.value, options);
+defer report.deinit();
+try checkReport(&report);
+```
+
+Pass the same label configuration when tearing down the project:
+
+```zig
+var report = executor.down(project_name, options);
+defer report.deinit();
+try checkReport(&report);
+```
+
+These options customize label keys, not their values. Use distinct, non-empty keys. Custom strings are borrowed and must remain valid throughout the operation.
+
+Keep label configuration consistent across application runs. Changing keys does not migrate or relabel existing resources: `up()` may report ownership collisions or configuration changes, and `down()` may no
+longer discover resources created with previous keys.
+
+External networks are not labeled or adopted as managed resources.
+
 ## Public API
 
 The library exposes two feature namespaces:
