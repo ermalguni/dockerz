@@ -62,9 +62,9 @@ pub const ContainerCreateRequest = struct {
     pub fn jsonStringify(self: ContainerCreateRequest, json_string: *std.json.Stringify) !void {
         try json_string.beginObject();
 
-        inline for (std.meta.fields(models.ContainerConfig)) |field| {
-            if (@field(self.config, field.name)) |value| {
-                try json_string.objectField(field.name);
+        inline for (std.meta.fieldNames(models.ContainerConfig)) |field_name| {
+            if (@field(self.config, field_name)) |value| {
+                try json_string.objectField(field_name);
                 try json_string.write(value);
             }
         }

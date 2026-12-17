@@ -12,7 +12,7 @@ pub const Version = struct {
 
     // return the string version like "1.55"
     pub fn to_string(self: Version, allocator: std.mem.Allocator) ![]const u8 {
-        return try std.fmt.allocPrint(allocator, "{d}.{d}", .{ self.major, self.minor });
+        return try allocator.print("{d}.{d}", .{ self.major, self.minor });
     }
 
     // takes a version string and generates the Version struct

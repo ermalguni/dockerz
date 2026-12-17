@@ -1,16 +1,16 @@
 .{
     .name = .dockerz,
     .version = "0.1.0",
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0xca47fd05f9359a21,
     .dependencies = .{
         .dusty = .{
-            .url = "git+https://github.com/lalinsky/dusty?ref=v0.3.1#494f856d1795cfbf6180f6f8e5a80665d8114174",
-            .hash = "dusty-0.3.1-Qdw7Rpd3IABFjZ0h7ymC-j2FkkcPRA52RYSW6AMojKlY",
+            .url = "git+https://github.com/lalinsky/dusty?ref=v0.6.0#ac5e6c0ab15fee31f66b81dd3c295c889d5a3466",
+            .hash = "dusty-0.6.0-Qdw7RoODJwBn5ukzPr8vz8WuFiUCiafCZCOLQIkVI4Iy",
         },
         .zig_yaml = .{
-            .url = "git+https://github.com/ermalguni/zig-yaml#4029cc5e333f7f08b8a26f4aab695bed731be9b6",
-            .hash = "zig_yaml-0.3.5-C1161jkzAwD2LYIN7x7fOjiTrDHozwh-RjCJE51bchA_",
+            .url = "git+https://github.com/ermalguni/zig-yaml#89eb69c376940c5b962bb440e39462bce234d4b4",
+            .hash = "zig_yaml-0.3.6-C1161kYxAwA2WnDCBcE24vL4ZEQpaC2X4ghF2aFuQZkE",
         },
     },
     .paths = .{

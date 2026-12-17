@@ -17,7 +17,8 @@ pub const Transfer = struct {
         destination: *std.Io.Writer,
         options: SaveOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .{ .allocator = self.client.allocator };
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -46,7 +47,8 @@ pub const Transfer = struct {
             return error.NoImageSelected;
         }
 
-        var target: std.Io.Writer.Allocating = .{ .allocator = self.client.allocator };
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+
         defer target.deinit();
 
         try writeEndpointTarget(

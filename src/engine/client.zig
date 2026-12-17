@@ -66,8 +66,7 @@ pub const Client = struct {
         const base_url = switch (transport) {
             .unix => try allocator.dupe(u8, "http://localhost"),
 
-            .tcp => |tcp| try std.fmt.allocPrint(
-                allocator,
+            .tcp => |tcp| try allocator.print(
                 "{s}://{s}:{d}",
                 .{
                     if (tcp.tls != null) "https" else "http",
@@ -130,11 +129,11 @@ pub const Client = struct {
 
     fn buildUrl(self: *Client, target: []const u8, versioned: bool) ![]u8 {
         if (!versioned) {
-            return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.base_url, target });
+            return self.allocator.print("{s}{s}", .{ self.base_url, target });
         }
 
         const vers = self.negotiated_version orelse return error.ApiVersionNotNegotiated;
-        return std.fmt.allocPrint(self.allocator, "{s}/v{d}.{d}{s}", .{ self.base_url, vers.major, vers.minor, target });
+        return self.allocator.print("{s}/v{d}.{d}{s}", .{ self.base_url, vers.major, vers.minor, target });
     }
 
     pub fn request(self: *Client, options: RequestOptions) !dusty.ClientResponse {
@@ -421,8 +420,8 @@ test "Docker diagnostics survive response cleanup and clear before the next requ
         const details = client.last_error.?;
 
         try std.testing.expectEqual(
-            @intFromEnum(case.status),
-            @intFromEnum(details.status),
+            @backingInt(case.status),
+            @backingInt(details.status),
         );
 
         if (case.message) |message| {

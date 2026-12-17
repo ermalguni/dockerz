@@ -190,11 +190,11 @@ fn apply(
         );
 
         plan.* = .{
-            .name = try std.fmt.allocPrint(
-                a,
+            .name = try a.print(
                 "{s}-{s}-1",
                 .{ project.name, service.name },
             ),
+
             .id = null,
             .request = .{
                 .config = .{

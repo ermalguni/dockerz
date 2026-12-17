@@ -65,7 +65,8 @@ pub const Registry = struct {
     client: *Client,
 
     pub fn search(self: Registry, term: []const u8, options: SearchOptions) !std.json.Parsed([]const SearchResult) {
-        var target: std.Io.Writer.Allocating = .{ .allocator = self.client.allocator };
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+
         defer target.deinit();
 
         try writeEndpointTarget(

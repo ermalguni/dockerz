@@ -30,7 +30,7 @@ pub fn digest(a: Allocator, value: anytype) ![]const u8 {
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(canonical, &hash, .{});
 
-    return std.fmt.allocPrint(a, "v1:{s}", .{
+    return a.print("v1:{s}", .{
         std.fmt.bytesToHex(hash, .lower),
     });
 }
@@ -63,7 +63,7 @@ pub fn environment(
 
     for (sorted, result) |env, *text| {
         text.* = if (env.value) |value|
-            try std.fmt.allocPrint(a, "{s}={s}", .{ env.name, value })
+            try a.print("{s}={s}", .{ env.name, value })
         else
             env.name;
     }

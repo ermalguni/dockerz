@@ -69,7 +69,7 @@ pub const Project = struct {
             }
 
             if (service.image.len == 0 or
-                std.mem.indexOfAny(
+                std.mem.findAny(
                     u8,
                     service.image,
                     " \t\r\n\x00",
@@ -83,10 +83,10 @@ pub const Project = struct {
 
             for (service.environment, 0..) |env, i| {
                 if (env.name.len == 0 or
-                    std.mem.indexOfAny(u8, env.name, "=\x00") != null) return error.InvalidEnvironment;
+                    std.mem.findAny(u8, env.name, "=\x00") != null) return error.InvalidEnvironment;
 
                 if (env.value) |value| {
-                    if (std.mem.indexOfScalar(u8, value, 0) != null)
+                    if (std.mem.findScalar(u8, value, 0) != null)
                         return error.InvalidEnvironment;
                 }
 

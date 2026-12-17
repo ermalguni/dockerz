@@ -40,8 +40,7 @@ pub fn parseNetwork(
     else if (external)
         try allocator.dupe(u8, key)
     else
-        try std.fmt.allocPrint(
-            allocator,
+        try allocator.print(
             "{s}_{s}",
             .{ project_name, key },
         );

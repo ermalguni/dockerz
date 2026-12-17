@@ -39,16 +39,15 @@ fn destroy(
     const a = report.arena.allocator();
     const labels = options.labels;
 
-    const project_filter = try std.fmt.allocPrint(
-        a,
+    const project_filter = try a.print(
         "{s}={s}",
         .{ labels.project, project_name },
     );
-    const managed_filter = try std.fmt.allocPrint(
-        a,
+    const managed_filter = try a.print(
         "{s}=true",
         .{labels.managed},
     );
+
     const filters = try std.json.Stringify.valueAlloc(
         a,
         .{

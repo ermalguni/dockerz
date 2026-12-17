@@ -82,7 +82,8 @@ pub const Builder = struct {
         options: BuildOptions,
         progress: anytype,
     ) !void {
-        var target: std.Io.Writer.Allocating = .{ .allocator = self.client.allocator };
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -146,7 +147,8 @@ pub const Builder = struct {
         self: Builder,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .{ .allocator = self.client.allocator };
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+
         defer target.deinit();
 
         try writeEndpointTarget(

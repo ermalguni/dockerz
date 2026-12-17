@@ -22,16 +22,16 @@ fn resolveImage(
         var repository = reference;
         var tag: ?[]const u8 = null;
 
-        if (std.mem.lastIndexOfScalar(u8, reference, '@')) |at| {
+        if (std.mem.findScalarLast(u8, reference, '@')) |at| {
             repository = reference[0..at];
             tag = reference[at + 1 ..];
         } else {
-            const slash = std.mem.lastIndexOfScalar(
+            const slash = std.mem.findScalarLast(
                 u8,
                 reference,
                 '/',
             );
-            const colon = std.mem.lastIndexOfScalar(
+            const colon = std.mem.findScalarLast(
                 u8,
                 reference,
                 ':',

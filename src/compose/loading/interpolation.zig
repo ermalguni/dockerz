@@ -164,7 +164,7 @@ fn expandInto(
         if (colon) i += 1;
 
         if (i == input.len or
-            std.mem.indexOfScalar(u8, "-?+", input[i]) == null)
+            std.mem.findScalar(u8, "-?+", input[i]) == null)
         {
             return error.InvalidInterpolation;
         }
@@ -324,7 +324,7 @@ pub fn splitCommand(
             const next = input[i + 1];
 
             if (quote == .none or
-                std.mem.indexOfScalar(u8, "$`\"\\\n", next) != null)
+                std.mem.findScalar(u8, "$`\"\\\n", next) != null)
             {
                 i += 1;
 

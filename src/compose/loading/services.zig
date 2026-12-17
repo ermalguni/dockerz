@@ -50,7 +50,7 @@ fn parseEnvironment(
         for (list, 0..) |item, index| {
             const text = item.asScalar() orelse return error.InvalidEnvironmentEntry;
 
-            if (std.mem.indexOfScalar(u8, text, '=')) |separator| {
+            if (std.mem.findScalar(u8, text, '=')) |separator| {
                 entries[index] = .{
                     .name = try arena.dupe(u8, text[0..separator]),
                     .value = try arena.dupe(u8, text[separator + 1 ..]),
