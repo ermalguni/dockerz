@@ -5,7 +5,7 @@ const registry = @import("../../engine/images/registry.zig");
 
 const Allocator = std.mem.Allocator;
 
-fn resolveImage(
+pub fn resolveImage(
     client: *Client,
     a: Allocator,
     reference: []const u8,

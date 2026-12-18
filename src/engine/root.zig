@@ -1,3 +1,5 @@
+const std = @import("std");
+
 pub const models = @import("generated/models.zig");
 pub const Client = @import("client.zig").Client;
 pub const ClientConfig = @import("client.zig").ClientConfig;
@@ -13,9 +15,18 @@ pub const images = @import("images/root.zig");
 pub const system = @import("system/root.zig");
 
 test {
-    _ = @import("client.zig");
-    _ = @import("system/root.zig");
-    _ = @import("system/version.zig");
-    _ = @import("containers/root.zig");
+    std.testing.refAllDecls(Client);
+    std.testing.refAllDecls(Version);
+    std.testing.refAllDecls(containers.Containers);
+    std.testing.refAllDecls(networks.Networks);
+    std.testing.refAllDecls(volumes.Volumes);
+    std.testing.refAllDecls(images.Images);
+    std.testing.refAllDecls(images.local_api.Local);
+    std.testing.refAllDecls(images.registry_api.Registry);
+    std.testing.refAllDecls(images.builder_api.Builder);
+    std.testing.refAllDecls(images.transfer_api.Transfer);
+    std.testing.refAllDecls(system.System);
+
     _ = @import("transport/tcp.zig");
+    _ = @import("transport/unix.zig");
 }

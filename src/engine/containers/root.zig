@@ -62,7 +62,7 @@ pub const ContainerCreateRequest = struct {
     pub fn jsonStringify(self: ContainerCreateRequest, json_string: *std.json.Stringify) !void {
         try json_string.beginObject();
 
-        inline for (std.meta.fieldNames(models.ContainerConfig)) |field_name| {
+        inline for (comptime std.meta.fieldNames(models.ContainerConfig)) |field_name| {
             if (@field(self.config, field_name)) |value| {
                 try json_string.objectField(field_name);
                 try json_string.write(value);
@@ -356,7 +356,7 @@ pub const Containers = struct {
         resp.deinit();
     }
 
-    pub fn prune(self: Containers, options: PruneOptions) !void {
+    pub fn prune(self: Containers, options: PruneOptions) !std.json.Parsed(PruneResponse) {
         var target: std.Io.Writer.Allocating = .init(self.client.allocator);
         defer target.deinit();
 

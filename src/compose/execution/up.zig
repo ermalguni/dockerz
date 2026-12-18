@@ -3,6 +3,8 @@ const Client = @import("../../engine/client.zig").Client;
 const composeModel = @import("../model.zig");
 const Options = @import("options.zig").Options;
 const Report = @import("report.zig").Report;
+const cleanup = @import("cleanup.zig");
+const resolveImage = @import("images.zig").resolveImage;
 const ownership = @import("ownership.zig");
 const configuration = @import("configuration.zig");
 const containers = @import("../../engine/containers/root.zig");
@@ -32,7 +34,7 @@ pub fn up(
     options: Options,
 ) Report {
     var report: Report = .{
-        .arena = .init(client.client.allocator),
+        .arena = .init(client.allocator),
     };
 
     apply(client, project, options, &report) catch |err| {
@@ -41,7 +43,8 @@ pub fn up(
         var index = report.created_containers.items.len;
         while (index > 0) {
             index -= 1;
-            client.removeContainer(
+            cleanup.removeContainer(
+                client,
                 report.created_containers.items[index].value.Id,
                 options,
                 &report,
@@ -51,7 +54,8 @@ pub fn up(
         index = report.created_networks.items.len;
         while (index > 0) {
             index -= 1;
-            client.removeNetwork(
+            cleanup.removeNetwork(
+                client,
                 report.created_networks.items[index].value.Id,
                 &report,
             );
@@ -124,7 +128,9 @@ fn apply(
         if (!eq(network_value.Name, network.engine_name)) return error.NetworkNameCollision;
 
         if (network.configuration == .managed) {
-            if (!isOwned(labels, network_value.Labels, project.name, network_label) or !isOwned(labels, network_value.Labels, network_label, network.key)) {
+            if (!isOwned(labels, network_value.Labels, project.name, network_label) or
+                !labelIs(network_value.Labels, network_label, network.key))
+            {
                 return error.NetworkNameCollision;
             }
 
@@ -144,7 +150,8 @@ fn apply(
     // Check every existing service before creating project resources
     // or starting containers. Image pulls may populate Docker's cache.
     for (project.services, services) |service, *plan| {
-        const image = try client.resolveImage(
+        const image = try resolveImage(
+            client,
             a,
             service.image,
             options,
@@ -202,6 +209,7 @@ fn apply(
                     .Cmd = service.command,
                     .Env = env,
                     .Labels = try setLabels(
+                        labels,
                         a,
                         project.name,
                         service_label,

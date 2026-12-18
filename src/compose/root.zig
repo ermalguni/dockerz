@@ -1,3 +1,5 @@
+const std = @import("std");
+
 const model = @import("model.zig");
 const loading = @import("loading/root.zig");
 const execution = @import("execution/root.zig");
@@ -19,7 +21,10 @@ pub const Report = execution.Report;
 pub const CleanupError = execution.CleanupError;
 
 test {
-    _ = loading;
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(Executor);
+    std.testing.refAllDecls(Report);
+
     _ = @import("execution/configuration.zig");
     _ = @import("execution/ownership.zig");
 }
