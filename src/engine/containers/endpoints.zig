@@ -9,6 +9,30 @@ pub const List: Endpoint = .{
     },
 };
 
+pub const Logs: Endpoint = .{
+    .path = "/containers/{f}/logs",
+    .query = &.{
+        .{ .field = "stdout", .name = "stdout", .tag = .boolean },
+        .{ .field = "stderr", .name = "stderr", .tag = .boolean },
+        .{ .field = "follow", .name = "follow", .tag = .boolean },
+        .{ .field = "since", .name = "since", .tag = .int },
+        .{ .field = "until", .name = "until", .tag = .int },
+        .{ .field = "timestamps", .name = "timestamps", .tag = .boolean },
+        .{ .field = "tail", .name = "tail", .tag = .uint },
+    },
+};
+
+pub const ExecCreate: Endpoint = .{ .path = "/containers/{f}/exec" };
+pub const ExecStart: Endpoint = .{ .path = "/exec/{f}/start" };
+pub const ExecInspect: Endpoint = .{ .path = "/exec/{f}/json" };
+
+pub const Wait: Endpoint = .{
+    .path = "/containers/{f}/wait",
+    .query = &.{
+        .{ .field = "condition", .name = "condition", .tag = .string },
+    },
+};
+
 pub const Start: Endpoint = .{
     .path = "/containers/{f}/start",
     .query = &.{

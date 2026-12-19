@@ -100,6 +100,36 @@ The library exposes two feature namespaces:
 - `dockerz.engine`: Docker client, configuration, API models, version information, and resource-specific APIs.
 - `dockerz.compose`: project loading, project models, execution options, the executor, and execution reports.
 
+### Container logs
+
+`client.containers().logs(id, options, output)` streams logs into caller-provided
+`std.Io.Writer`s. Supply `.stdout`, `.stderr`, or both in `output` to select
+channels. The client inspects the container to detect TTY mode unless you pass
+`.format = .raw` or `.format = .multiplexed`. TTY logs are merged and require a
+stdout writer.
+
+Use `.follow = true` to keep reading until Docker closes the stream. Follow mode
+flushes output as it arrives; otherwise the caller flushes the writers. `timeout`
+covers only the logs response headers, not the streamed body.
+
+### Container exec
+
+`client.containers().exec(id, options, output)` runs `options.command` in a
+running container. Pass an argument list (including the executable); Docker
+does not invoke a shell unless you request one. The call accepts environment
+entries, a user, and a working directory. It flushes stdout and stderr to the
+supplied writers as bytes arrive and discards channels without writers.
+
+A nonzero exit code is a return value. Interactive stdin, TTYs, and detached
+execution are not supported. The timeout applies to each HTTP request; it
+does not bound the command's runtime or the streamed output.
+
+To run the live logs and exec smoke tests, set `DOCKERZ_TEST_IMAGE` to an image
+already on the local daemon with `/bin/sh` and `sleep`, then run
+`zig build test -Ddocker-integration=true`. Neither test pulls an image.
+
+### Compose executor
+
 Connect an Engine client before passing it to `compose.Executor`. The executor borrows the client; the caller retains ownership.
 
 `Executor.up()` and `Executor.down()` return reports. Inspect `failure` and `cleanup_errors.items`, then call `Report.deinit()`. Deinitializing a report releases memory only; explicit `down()` performs project teardown.
