@@ -48,7 +48,7 @@ pub fn parseNetwork(
     return .{
         .key = try allocator.dupe(u8, key),
         .engine_name = engine_name,
-        .configuration = .{
+        .configuration = if (external) .external else .{
             .managed = .{
                 .driver = if (map.get("driver")) |val|
                     try allocator.dupe(u8, try scalar(val))

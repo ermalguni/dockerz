@@ -370,6 +370,28 @@ test "Compose depends_on rejects unsupported options and malformed declarations"
     }
 }
 
+test "Compose external network preserves explicit and implicit names" {
+    var loaded = try load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: alpine
+        \\    networks: [shared, upstream]
+        \\networks:
+        \\  shared:
+        \\    external: true
+        \\    name: outside
+        \\  upstream:
+        \\    external: true
+    , .{});
+    defer loaded.deinit();
+
+    const networks = loaded.value.networks;
+    try std.testing.expectEqualStrings("outside", networks[0].engine_name);
+    try std.testing.expectEqualStrings("upstream", networks[1].engine_name);
+    for (networks) |network| try std.testing.expect(network.configuration == .external);
+}
+
 test "explicit default resolves before implicit user and owns source data" {
     const allocator = std.testing.allocator;
 

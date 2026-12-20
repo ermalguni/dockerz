@@ -283,6 +283,31 @@ fn dependencyCleanup(comptime id: []const u8) [2]Response {
     };
 }
 
+test "Compose external network uses an existing unlabeled network and never creates it" {
+    var loaded = try @import("../loading/root.zig").load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    image: alpine
+        \\networks:
+        \\  default:
+        \\    external: true
+        \\    name: shared
+    , .{});
+    defer loaded.deinit();
+
+    try run(.up, loaded.value, .{}, &(preflight ++ [_]Response{
+        .{ .target = container_inspect, .status = .not_found },
+        dependencyCreate("job"),
+        start,
+    }), .{});
+
+    try run(.up, loaded.value, .{}, &.{.{
+        .target = preflight[0].target,
+        .status = .not_found,
+    }}, .{ .failure = error.ExternalNetworkNotFound });
+}
+
 test "Compose depends_on from YAML creates and starts dependencies first and blocks on failure" {
     var loaded = try @import("../loading/root.zig").load(std.testing.allocator,
         \\name: demo
