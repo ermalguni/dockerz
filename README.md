@@ -9,7 +9,7 @@ The Compose loader accepts a single YAML document from memory and returns an are
 Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
-- Service: `image`, `command`, `environment`, `networks`, `restart`, `ports`, `volumes`.
+- Service: `image`, `command`, `environment`, `networks`, `restart`, `ports`, `volumes`, `depends_on`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
@@ -59,6 +59,32 @@ an atomic inspect-and-delete operation.
 Project-name precedence is an explicit caller override, the document's `name`, then a caller-provided fallback. Directory-name discovery is not performed.
 
 Unsupported behavior-bearing fields are rejected. Extension fields prefixed with `x-` are ignored when checking configuration fields. The obsolete top-level `version` field is accepted but has no effect.
+
+### Service dependencies
+
+`depends_on` accepts a list of service names or a mapping with
+`condition: service_started`. Dependencies are created and started before
+their dependents. A successful start does not imply application readiness.
+Other conditions, optional dependencies, and restart propagation are
+unsupported. Unknown, duplicate, self-referencing, and cyclic dependencies
+fail validation before Docker is contacted.
+
+```yaml
+name: demo
+services:
+  web:
+    image: nginx
+    depends_on: [cache]
+  cache:
+    image: redis
+```
+
+Use `Executor.downProject(project, options)` to remove dependents before
+their dependencies while preserving volumes. `Executor.downWithVolumes()`
+uses the same order before removing eligible volumes. Both remove owned
+containers absent from the model first, in discovery order.
+`Executor.down(project_name, options)` has no dependency graph and retains
+discovery order.
 
 Loading only constructs and validates the project; it does not create Docker resources.
 

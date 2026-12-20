@@ -26,7 +26,7 @@ const Scope = enum {
             .project => if (std.mem.eql(u8, key, "services")) .services else if (std.mem.eql(u8, key, "networks") or std.mem.eql(u8, key, "volumes")) .resources else .plain,
             .services => .service,
             .resources => .resource,
-            .service => if (std.mem.eql(u8, key, "networks")) .attachments else if (std.mem.eql(u8, key, "ports") or std.mem.eql(u8, key, "volumes")) .entries else .plain,
+            .service => if (std.mem.eql(u8, key, "networks") or std.mem.eql(u8, key, "depends_on")) .attachments else if (std.mem.eql(u8, key, "ports") or std.mem.eql(u8, key, "volumes")) .entries else .plain,
             .attachments => .attachment,
             else => .plain,
         };

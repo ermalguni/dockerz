@@ -69,7 +69,8 @@ fn apply(
     options: Options,
     report: *Report,
 ) !void {
-    try project.validate();
+    const service_order = try project.validateAndOrderServices(client.allocator);
+    defer if (service_order) |order| client.allocator.free(order);
 
     const labels = options.labels;
     const missing_volumes = try volumes.prepare(client, project, labels, report);
@@ -307,10 +308,9 @@ fn apply(
             cleanup.removeContainer(client, report.created_containers.items[index].value.Id, options, report);
         }
 
-        index = pending_count;
-        while (index > 0) {
-            index -= 1;
-            restore(client, pending[index], report);
+        // Backups were recorded in create order; restore dependencies first.
+        for (pending[0..pending_count]) |entry| {
+            restore(client, entry, report);
         }
 
         index = if (report.replacement_recovery.items.len == 0) report.created_networks.items.len else 0;
@@ -338,7 +338,9 @@ fn apply(
         plan.id = created.value.Id;
     }
 
-    for (services) |*plan| {
+    for (0..services.len) |position| {
+        const index = if (service_order) |order| order[position] else position;
+        const plan = &services[index];
         var replacement: ?*PendingReplacement = null;
         if (plan.action == .replace) {
             const entry = &pending[pending_count];
@@ -368,8 +370,9 @@ fn apply(
         }
     }
 
-    for (services) |plan| {
-        try client.containers().start(plan.action.reuse, .{});
+    for (0..services.len) |position| {
+        const index = if (service_order) |order| order[position] else position;
+        try client.containers().start(services[index].action.reuse, .{});
     }
 
     // Starts succeeded. Backup deletion failures must not unwind the new deployment.

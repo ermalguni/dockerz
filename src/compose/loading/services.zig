@@ -6,6 +6,7 @@ const ports = @import("ports.zig");
 const volumes = @import("volumes.zig");
 
 const scalar = @import("yaml.zig").scalar;
+const boolean = @import("yaml.zig").boolean;
 const checkFields = @import("yaml.zig").checkFields;
 const parseStrings = @import("yaml.zig").parseStrings;
 
@@ -91,6 +92,7 @@ pub fn parseService(
             "restart",
             "ports",
             "volumes",
+            "depends_on",
         },
     );
 
@@ -118,7 +120,39 @@ pub fn parseService(
             try volumes.parseMounts(allocator, v, mount_options)
         else
             &.{},
+        .depends_on = if (map.get("depends_on")) |v|
+            try parseDependencies(allocator, v)
+        else
+            &.{},
     };
+}
+
+fn parseDependencies(allocator: std.mem.Allocator, value: Yaml.Value) ![]const []const u8 {
+    if (value.asList() != null) return parseStrings(allocator, value);
+
+    const dependencies = value.asMap() orelse return error.InvalidDependsOn;
+    const names = try allocator.alloc([]const u8, dependencies.count());
+    var iterator = dependencies.iterator();
+    var index: usize = 0;
+    while (iterator.next()) |entry| : (index += 1) {
+        const options = entry.value_ptr.asMap() orelse return error.InvalidDependsOn;
+        try checkFields(options, &.{ "condition", "required", "restart" });
+
+        const condition = try scalar(options.get("condition") orelse
+            return error.MissingDependencyCondition);
+        if (!std.mem.eql(u8, condition, "service_started"))
+            return error.UnsupportedDependencyCondition;
+
+        if (options.get("required")) |required| {
+            if (!(try boolean(required))) return error.UnsupportedOptionalDependency;
+        }
+        if (options.get("restart")) |restart| {
+            if (try boolean(restart)) return error.UnsupportedDependencyRestart;
+        }
+
+        names[index] = try allocator.dupe(u8, entry.key_ptr.*);
+    }
+    return names;
 }
 
 fn parseRestart(value: Yaml.Value) !model.RestartPolicy {

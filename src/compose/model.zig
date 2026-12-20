@@ -80,6 +80,7 @@ pub const Service = struct {
     restart: RestartPolicy = .no,
     ports: []const Port = &.{},
     mounts: []const Mount = &.{},
+    depends_on: []const []const u8 = &.{},
 };
 
 pub const ManagedNetwork = struct {
@@ -102,7 +103,18 @@ pub const Project = struct {
     networks: []const Network,
     volumes: []const Volume = &.{},
 
-    pub fn validate(self: Project) !void {
+    pub fn validate(self: Project, scratch: std.mem.Allocator) !void {
+        if (try self.validateAndOrderServices(scratch)) |order| scratch.free(order);
+    }
+
+    /// Returns caller-owned service indices, or null when project order already suffices
+    /// because no dependencies are declared.
+    pub fn validateAndOrderServices(self: Project, scratch: std.mem.Allocator) !?[]usize {
+        try self.validateConfiguration();
+        return orderServices(self.services, scratch);
+    }
+
+    fn validateConfiguration(self: Project) !void {
         if (!isValidProjectName(self.name))
             return error.InvalidProjectName;
 
@@ -215,6 +227,74 @@ pub const Project = struct {
         }
     }
 };
+
+fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usize {
+    var edge_count: usize = 0;
+    for (services) |service| edge_count += service.depends_on.len;
+    if (edge_count == 0) return null;
+
+    const Node = struct {
+        remaining: usize,
+        first_edge: ?usize = null,
+        seen_from: ?usize = null,
+    };
+    const Edge = struct { dependent: usize, next: ?usize };
+
+    const nodes = try scratch.alloc(Node, services.len);
+    defer scratch.free(nodes);
+    const edges = try scratch.alloc(Edge, edge_count);
+    defer scratch.free(edges);
+
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_name.deinit(scratch);
+    for (services, nodes, 0..) |service, *node, index| {
+        try by_name.put(scratch, service.name, index);
+        node.* = .{ .remaining = service.depends_on.len };
+    }
+
+    // Prepend edges in reverse project order so traversal visits dependents in project order.
+    var edge_index: usize = 0;
+    var dependent = services.len;
+    while (dependent != 0) {
+        dependent -= 1;
+        for (services[dependent].depends_on) |name| {
+            const dependency = by_name.get(name) orelse return error.UnknownServiceDependency;
+            if (dependency == dependent) return error.SelfServiceDependency;
+            const node = &nodes[dependency];
+            if (node.seen_from == dependent) return error.DuplicateServiceDependency;
+            node.seen_from = dependent;
+            edges[edge_index] = .{ .dependent = dependent, .next = node.first_edge };
+            node.first_edge = edge_index;
+            edge_index += 1;
+        }
+    }
+
+    const order = try scratch.alloc(usize, services.len);
+    errdefer scratch.free(order);
+    var ready_count: usize = 0;
+    for (nodes, 0..) |node, index| {
+        if (node.remaining != 0) continue;
+        order[ready_count] = index;
+        ready_count += 1;
+    }
+
+    var cursor: usize = 0;
+    while (cursor < ready_count) : (cursor += 1) {
+        var next = nodes[order[cursor]].first_edge;
+        while (next) |index| {
+            const edge = edges[index];
+            next = edge.next;
+            const node = &nodes[edge.dependent];
+            node.remaining -= 1;
+            if (node.remaining != 0) continue;
+            order[ready_count] = edge.dependent;
+            ready_count += 1;
+        }
+    }
+
+    if (ready_count != services.len) return error.ServiceDependencyCycle;
+    return order;
+}
 
 pub const LoadedProject = struct {
     arena: std.heap.ArenaAllocator,

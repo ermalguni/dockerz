@@ -166,7 +166,7 @@ const Expected = struct {
     recovery: []const @import("report.zig").ReplacementRecovery = &.{},
 };
 
-const Operation = enum { up, down, down_with_volumes };
+const Operation = enum { up, down, down_project, down_with_volumes };
 
 fn run(
     operation: Operation,
@@ -193,6 +193,7 @@ fn run(
     var report = switch (operation) {
         .up => executor.up(project, options),
         .down => executor.down(project.name, options),
+        .down_project => executor.downProject(project, options),
         .down_with_volumes => executor.downWithVolumes(project, options),
     };
     defer report.deinit();
@@ -223,6 +224,175 @@ fn runUp(
         }},
         .networks = shared_networks,
     }, .{}, responses, .{ .failure = expected_failure });
+}
+
+test "Compose depends_on rejects a programmatic cycle before contacting Docker" {
+    const project: model.Project = .{
+        .name = "demo",
+        .services = &.{
+            .{
+                .name = "web",
+                .image = "alpine",
+                .networks = &.{.{ .network_index = 0 }},
+                .depends_on = &.{"db"},
+            },
+            .{
+                .name = "db",
+                .image = "alpine",
+                .networks = &.{.{ .network_index = 0 }},
+                .depends_on = &.{"web"},
+            },
+        },
+        .networks = shared_networks,
+    };
+
+    try run(.up, project, .{}, &.{}, .{ .failure = error.ServiceDependencyCycle });
+}
+
+const dependent_project: model.Project = .{
+    .name = "demo",
+    .networks = shared_networks,
+    .services = &.{
+        .{
+            .name = "web",
+            .image = "alpine",
+            .networks = &.{.{ .network_index = 0 }},
+            .depends_on = &.{"db"},
+        },
+        .{ .name = "db", .image = "alpine", .networks = &.{.{ .network_index = 0 }} },
+    },
+};
+
+fn dependencyCreate(comptime service: []const u8) Response {
+    return .{
+        .target = "/v1.55/containers/create?name=demo-" ++ service ++ "-1",
+        .method = .POST,
+        .status = .created,
+        .body = "{\"Id\":\"" ++ service ++ "-1\",\"Warnings\":[]}",
+    };
+}
+
+fn dependencyStart(comptime id: []const u8, status: std.http.Status) Response {
+    return .{ .target = "/v1.55/containers/" ++ id ++ "/start", .method = .POST, .status = status };
+}
+
+fn dependencyCleanup(comptime id: []const u8) [2]Response {
+    return .{
+        .{ .target = "/v1.55/containers/" ++ id ++ "/stop", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/" ++ id, .method = .DELETE, .status = .no_content },
+    };
+}
+
+test "Compose depends_on from YAML creates and starts dependencies first and blocks on failure" {
+    var loaded = try @import("../loading/root.zig").load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: alpine
+        \\    depends_on:
+        \\      db:
+        \\        condition: service_started
+        \\  db:
+        \\    image: alpine
+    , .{});
+    defer loaded.deinit();
+    const prepare = [_]Response{
+        .{ .target = "/v1.55/networks/demo_default", .status = .not_found },
+        preflight[1],
+        .{ .target = "/v1.55/containers/demo-web-1/json", .status = .not_found },
+        .{ .target = "/v1.55/containers/demo-db-1/json", .status = .not_found },
+        .{
+            .target = "/v1.55/networks/create",
+            .method = .POST,
+            .status = .created,
+            .body = "{\"Id\":\"net-1\",\"Warning\":\"\"}",
+        },
+        dependencyCreate("db"),
+        dependencyCreate("web"),
+    };
+
+    try run(.up, loaded.value, .{}, &(prepare ++ [_]Response{
+        dependencyStart("db-1", .no_content),
+        dependencyStart("web-1", .no_content),
+    }), .{});
+
+    try run(.up, loaded.value, .{}, &(prepare ++ [_]Response{
+        dependencyStart("db-1", .internal_server_error),
+    } ++ dependencyCleanup("web-1") ++ dependencyCleanup("db-1") ++ [_]Response{
+        .{ .target = "/v1.55/networks/net-1", .method = .DELETE, .status = .no_content },
+    }), .{ .failure = error.UnexpectedHttpStatus });
+}
+
+fn dependencyReplacementInspect(comptime service: []const u8) [2]Response {
+    const target = "/v1.55/containers/demo-" ++ service;
+    return .{
+        .{ .target = target ++ "-1-dockerz-rollback/json", .status = .not_found },
+        .{ .target = target ++ "-1/json", .body = "{\"Id\":\"old-" ++ service ++ "\",\"Image\":\"old-image\",\"State\":{\"Running\":true}," ++
+            "\"Config\":{\"Labels\":{\"io.dockerz.managed\":\"true\"," ++
+            "\"com.docker.compose.project\":\"demo\",\"com.docker.compose.service\":\"" ++
+            service ++ "\"}}}" },
+    };
+}
+
+fn dependencyRename(comptime service: []const u8, comptime suffix: []const u8) Response {
+    return .{
+        .target = "/v1.55/containers/old-" ++ service ++ "/rename?name=demo-" ++ service ++ "-1" ++ suffix,
+        .method = .POST,
+        .status = .no_content,
+    };
+}
+
+fn dependencyReplace(comptime service: []const u8) [3]Response {
+    return .{
+        .{
+            .target = "/v1.55/containers/old-" ++ service ++ "/stop",
+            .method = .POST,
+            .status = .no_content,
+        },
+        dependencyRename(service, "-dockerz-rollback"),
+        dependencyCreate(service),
+    };
+}
+
+test "Compose depends_on reuses a container when only its dependencies change" {
+    const allocator = std.testing.allocator;
+    const label = try createContainer(.{}, .{});
+    const body = try inspectJob(allocator, &label, null);
+    defer allocator.free(body);
+
+    var services = [2]model.Service{
+        dependent_project.services[0],
+        dependent_project.services[1],
+    };
+    services[0].name = "job";
+    var project = dependent_project;
+    project.services = &services;
+
+    const responses = preflight ++ [_]Response{
+        .{ .target = container_inspect, .body = body },
+        .{ .target = "/v1.55/containers/demo-db-1/json", .status = .not_found },
+        dependencyCreate("db"),
+        dependencyStart("db-1", .no_content),
+        start,
+    };
+    try run(.up, project, .{}, &responses, .{});
+}
+
+test "Compose depends_on restores original dependencies before their dependents" {
+    const responses = preflight ++
+        dependencyReplacementInspect("web") ++ dependencyReplacementInspect("db") ++
+        dependencyReplace("db") ++ dependencyReplace("web") ++ [_]Response{
+        dependencyStart("db-1", .no_content),
+        dependencyStart("web-1", .internal_server_error),
+    } ++ dependencyCleanup("web-1") ++ dependencyCleanup("db-1") ++ [_]Response{
+        dependencyRename("db", ""),
+        dependencyStart("old-db", .no_content),
+        dependencyRename("web", ""),
+        dependencyStart("old-web", .no_content),
+    };
+    try run(.up, dependent_project, .{ .container_replacement = .on_config_change }, &responses, .{
+        .failure = error.UnexpectedHttpStatus,
+    });
 }
 
 test "Compose replacement keeps the old container until the new start succeeds" {
@@ -857,6 +1027,40 @@ const container_cleanup = [_]Response{
     .{ .target = "/v1.55/containers/job-1/stop", .method = .POST, .status = .no_content },
     .{ .target = "/v1.55/containers/job-1", .method = .DELETE, .status = .no_content },
 };
+
+fn discoveredContainer(
+    comptime id: []const u8,
+    comptime service: []const u8,
+    comptime project: []const u8,
+) []const u8 {
+    return "{\"Id\":\"" ++ id ++ "\",\"Labels\":{\"io.dockerz.managed\":\"true\"," ++
+        "\"com.docker.compose.project\":\"" ++ project ++ "\",\"com.docker.compose.service\":\"" ++
+        service ++ "\"}}";
+}
+
+test "Compose depends_on tears down owned dependents first for project-aware operations" {
+    const discovery = comptime [_]Response{
+        .{
+            .target = down_preflight[0].target,
+            .body = "[" ++ discoveredContainer("db-1", "db", "demo") ++ "," ++
+                discoveredContainer("foreign-1", "web", "other") ++ "," ++
+                discoveredContainer("web-1", "web", "demo") ++ "," ++
+                discoveredContainer("orphan-1", "orphan", "demo") ++ "]",
+        },
+        down_preflight[1],
+    };
+    var project = dependent_project;
+    project.volumes = &.{data};
+
+    const ordered = discovery ++ dependencyCleanup("orphan-1") ++
+        dependencyCleanup("web-1") ++ dependencyCleanup("db-1");
+    try run(.down_project, project, volume_options, &ordered, .{});
+    try run(.down_with_volumes, project, volume_options, &(ordered ++ [_]Response{
+        .{ .target = inspect_data, .status = .not_found },
+    }), .{});
+    try run(.down, project, volume_options, &(discovery ++ dependencyCleanup("db-1") ++
+        dependencyCleanup("web-1") ++ dependencyCleanup("orphan-1")), .{});
+}
 
 test "Compose volumes keep data on down and limit explicit deletion to owned declarations" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

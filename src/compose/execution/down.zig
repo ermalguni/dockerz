@@ -14,6 +14,7 @@ const removeNetwork = cleanup.removeNetwork;
 
 const Target = union(enum) {
     project_name: []const u8,
+    project: composeModel.Project,
     with_volumes: composeModel.Project,
 };
 
@@ -34,26 +35,51 @@ pub fn down(
 }
 
 fn teardown(client: *Client, target: Target, options: Options, report: *Report) !void {
+    var shutdown_ranks: std.StringHashMapUnmanaged(usize) = .empty;
+    defer shutdown_ranks.deinit(client.allocator);
     const name = switch (target) {
         .project_name => |name| blk: {
             if (!composeModel.isValidProjectName(name)) return error.InvalidProjectName;
             break :blk name;
         },
-        .with_volumes => |project| blk: {
-            try project.validate();
-            if (project.volumes.len != 0) try options.labels.validate();
+        .project, .with_volumes => |project| blk: {
+            const order = try project.validateAndOrderServices(client.allocator);
+            defer if (order) |indices| client.allocator.free(indices);
+            if (target == .with_volumes and project.volumes.len != 0)
+                try options.labels.validate();
+
+            for (0..project.services.len) |position| {
+                const index = if (order) |indices| indices[position] else position;
+                try shutdown_ranks.put(
+                    client.allocator,
+                    project.services[index].name,
+                    project.services.len - position,
+                );
+            }
             break :blk project.name;
         },
     };
 
-    const containers_removed = try destroy(client, name, options, report);
+    const containers_removed = try destroy(client, name, shutdown_ranks, options, report);
     if (containers_removed and target == .with_volumes)
         try volumes.removeDeclared(client, target.with_volumes, options.labels, report);
 }
 
+const ContainerRemoval = struct {
+    id: []const u8,
+    rank: usize,
+    discovery_index: usize,
+
+    fn lessThan(_: void, lhs: ContainerRemoval, rhs: ContainerRemoval) bool {
+        if (lhs.rank != rhs.rank) return lhs.rank < rhs.rank;
+        return lhs.discovery_index < rhs.discovery_index;
+    }
+};
+
 fn destroy(
     client: *Client,
     project_name: []const u8,
+    shutdown_ranks: std.StringHashMapUnmanaged(usize),
     options: Options,
     report: *Report,
 ) !bool {
@@ -91,8 +117,8 @@ fn destroy(
     });
     defer network_list.deinit();
 
-    const container_ids = try a.alloc(
-        []const u8,
+    const containers = try a.alloc(
+        ContainerRemoval,
         container_list.value.len,
     );
     const network_ids = try a.alloc(
@@ -107,10 +133,12 @@ fn destroy(
         if (!isOwned(labels, item.Labels, project_name, labels.service))
             continue;
 
-        container_ids[nc] = try a.dupe(
-            u8,
-            item.Id orelse return error.InvalidDaemonResponse,
-        );
+        const service = ownership.stringField(item.Labels.?, labels.service).?;
+        containers[nc] = .{
+            .id = try a.dupe(u8, item.Id orelse return error.InvalidDaemonResponse),
+            .rank = shutdown_ranks.get(service) orelse 0,
+            .discovery_index = nc,
+        };
         nc += 1;
     }
 
@@ -127,8 +155,12 @@ fn destroy(
 
     try report.cleanup_errors.ensureTotalCapacity(a, nc + nn);
 
-    for (container_ids[0..nc]) |id| {
-        removeContainer(client, id, options, report);
+    // Owned services absent from the model have no known dependencies.
+    if (shutdown_ranks.count() != 0)
+        std.mem.sort(ContainerRemoval, containers[0..nc], {}, ContainerRemoval.lessThan);
+
+    for (containers[0..nc]) |container| {
+        removeContainer(client, container.id, options, report);
     }
     const containers_removed = report.cleanup_errors.items.len == 0;
 

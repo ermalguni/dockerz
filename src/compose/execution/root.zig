@@ -26,7 +26,16 @@ pub const Executor = struct {
         return down_impl.down(self.client, .{ .project_name = project_name }, options);
     }
 
-    /// Also deletes the project's declared, owned managed volumes after container removal.
+    /// Removes owned containers in reverse dependency order and preserves volumes.
+    pub fn downProject(
+        self: Executor,
+        project: composeModel.Project,
+        options: Options,
+    ) Report {
+        return down_impl.down(self.client, .{ .project = project }, options);
+    }
+
+    /// Like downProject, but also deletes declared, owned managed volumes.
     pub fn downWithVolumes(
         self: Executor,
         project: composeModel.Project,

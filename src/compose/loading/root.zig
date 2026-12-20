@@ -146,7 +146,7 @@ pub fn load(
         .volumes = volumes,
     };
 
-    try project.validate();
+    try project.validate(gpa);
 
     return .{
         .arena = arena,
@@ -254,6 +254,120 @@ test "Compose interpolation rejects duplicate variables and bounds total expansi
         },
     }));
     try std.testing.expectEqualStrings("services.web.command[8]", diagnostic.fieldPath());
+}
+
+test "Compose depends_on normalizes short and long forward references" {
+    const allocator = std.testing.allocator;
+    const source = try allocator.dupe(u8,
+        \\name: demo
+        \\services:
+        \\  short:
+        \\    image: alpine
+        \\    depends_on: [db]
+        \\  long:
+        \\    image: alpine
+        \\    depends_on:
+        \\      db:
+        \\        condition: service_started
+        \\        required: true
+        \\        restart: false
+        \\  db:
+        \\    image: alpine
+    );
+    var loaded = load(allocator, source, .{}) catch |err| {
+        allocator.free(source);
+        return err;
+    };
+    allocator.free(source);
+    defer loaded.deinit();
+
+    const services = loaded.value.services;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"db"}), services[0].depends_on);
+    try std.testing.expectEqualDeep(services[0].depends_on, services[1].depends_on);
+    try std.testing.expectEqual(@as(usize, 0), services[2].depends_on.len);
+}
+
+test "Compose depends_on orders chains and shared prerequisites deterministically" {
+    const allocator = std.testing.allocator;
+    var loaded = try load(allocator,
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: alpine
+        \\    depends_on: [cache, api]
+        \\  api:
+        \\    image: alpine
+        \\    depends_on: [db]
+        \\  cache:
+        \\    image: alpine
+        \\    depends_on: [db]
+        \\  db:
+        \\    image: alpine
+        \\  worker:
+        \\    image: alpine
+    , .{});
+    defer loaded.deinit();
+    const order = (try loaded.value.validateAndOrderServices(allocator)) orelse
+        return error.MissingServiceOrder;
+    defer allocator.free(order);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 4, 1, 2, 0 }, order);
+}
+
+test "Compose depends_on rejects invalid graphs during loading" {
+    const prefix =
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: alpine
+        \\
+    ;
+    for ([_]struct { suffix: []const u8, expected: anyerror }{
+        .{ .suffix = "    depends_on: [missing]\n", .expected = error.UnknownServiceDependency },
+        .{ .suffix = "    depends_on: [web]\n", .expected = error.SelfServiceDependency },
+        .{
+            .suffix = "    depends_on: [db, db]\n  db:\n    image: alpine\n",
+            .expected = error.DuplicateServiceDependency,
+        },
+        .{
+            .suffix = "    depends_on: [db]\n  db:\n    image: alpine\n    depends_on: [web]\n" ++
+                "  independent:\n    image: alpine\n",
+            .expected = error.ServiceDependencyCycle,
+        },
+    }) |case| {
+        const allocator = std.testing.allocator;
+        const source = try std.mem.concat(allocator, u8, &.{ prefix, case.suffix });
+        defer allocator.free(source);
+        try std.testing.expectError(case.expected, load(allocator, source, .{}));
+    }
+}
+
+test "Compose depends_on rejects unsupported options and malformed declarations" {
+    const prefix =
+        \\name: demo
+        \\services:
+        \\  db:
+        \\    image: alpine
+        \\  web:
+        \\    image: alpine
+        \\
+    ;
+    const dependency = "    depends_on:\n      db:\n";
+    const started = "        condition: service_started\n";
+    for ([_]struct { suffix: []const u8, expected: anyerror }{
+        .{ .suffix = "    depends_on: db\n", .expected = error.InvalidDependsOn },
+        .{ .suffix = dependency ++ "        required: true\n", .expected = error.MissingDependencyCondition },
+        .{ .suffix = dependency ++ "        condition: service_healthy\n", .expected = error.UnsupportedDependencyCondition },
+        .{ .suffix = dependency ++ "        condition: service_completed_successfully\n", .expected = error.UnsupportedDependencyCondition },
+        .{ .suffix = dependency ++ started ++ "        required: false\n", .expected = error.UnsupportedOptionalDependency },
+        .{ .suffix = dependency ++ started ++ "        restart: true\n", .expected = error.UnsupportedDependencyRestart },
+        .{ .suffix = dependency ++ started ++ "        required: maybe\n", .expected = error.ExpectedBoolean },
+        .{ .suffix = dependency ++ started ++ "        typo: false\n", .expected = error.UnsupportedComposeField },
+    }) |case| {
+        const allocator = std.testing.allocator;
+        const source = try std.mem.concat(allocator, u8, &.{ prefix, case.suffix });
+        defer allocator.free(source);
+        try std.testing.expectError(case.expected, load(allocator, source, .{}));
+    }
 }
 
 test "explicit default resolves before implicit user and owns source data" {
