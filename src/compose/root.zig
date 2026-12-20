@@ -2,6 +2,7 @@ const std = @import("std");
 
 const model = @import("model.zig");
 const loading = @import("loading/root.zig");
+const dot_env = @import("dot_env.zig");
 const execution = @import("execution/root.zig");
 
 pub const Project = model.Project;
@@ -22,10 +23,41 @@ pub const Variable = loading.Variable;
 pub const InterpolationOptions = loading.InterpolationOptions;
 pub const InterpolationDiagnostic = loading.InterpolationDiagnostic;
 
+pub const parseDotEnv = dot_env.parseDotEnv;
+pub const ParsedDotEnv = dot_env.ParsedDotEnv;
+pub const DotEnvDiagnostic = dot_env.DotEnvDiagnostic;
+pub const DotEnvOptions = dot_env.DotEnvOptions;
+
 pub const Executor = execution.Executor;
 pub const ExecutionOptions = execution.Options;
 pub const Report = execution.Report;
 pub const CleanupError = execution.CleanupError;
+
+test "Compose dotenv values reach the project without a second expansion pass" {
+    const allocator = std.testing.allocator;
+    var loaded = blk: {
+        var parsed = parsed: {
+            const upload = try allocator.dupe(u8, "TAG=stable\r\nTOKEN='${TAG}'");
+            defer allocator.free(upload);
+            break :parsed try parseDotEnv(allocator, upload, .{});
+        };
+        defer parsed.deinit();
+
+        break :blk try load(allocator,
+            \\name: demo
+            \\services:
+            \\  web:
+            \\    image: "nginx:${TAG}"
+            \\    environment:
+            \\      TOKEN: "${TOKEN}"
+        , .{ .interpolation = .{ .variables = parsed.variables } });
+    };
+    defer loaded.deinit();
+
+    const service = loaded.value.services[0];
+    try std.testing.expectEqualStrings("nginx:stable", service.image);
+    try std.testing.expectEqualStrings("${TAG}", service.environment[0].value.?);
+}
 
 test {
     std.testing.refAllDecls(@This());
