@@ -10,12 +10,76 @@ pub const NetworkAttachment = struct {
     aliases: []const []const u8 = &.{},
 };
 
+pub const RestartPolicy = union(enum) {
+    no,
+    always,
+    unless_stopped,
+    /// Null or zero allows unlimited retries.
+    on_failure: ?u32,
+};
+
+pub const Port = struct {
+    target: u16,
+    /// Null or zero lets Docker assign a host port.
+    published: ?u16 = null,
+    /// Null leaves the host address at Docker's default.
+    host_ip: ?HostIp = null,
+    protocol: Protocol = .tcp,
+
+    pub const HostIp = union(enum) {
+        ip4: [4]u8,
+        ip6: [16]u8,
+    };
+
+    pub const Protocol = enum { tcp, udp };
+
+    pub fn order(left: Port, right: Port) std.math.Order {
+        const target_order = std.math.order(left.target, right.target);
+        if (target_order != .eq) return target_order;
+        if (left.protocol != right.protocol) return if (left.protocol == .tcp) .lt else .gt;
+        const published_order = std.math.order(left.published orelse 0, right.published orelse 0);
+        if (published_order != .eq) return published_order;
+
+        const left_ip = left.host_ip orelse return if (right.host_ip == null) .eq else .lt;
+        const right_ip = right.host_ip orelse return .gt;
+        return switch (left_ip) {
+            .ip4 => |ip| switch (right_ip) {
+                .ip4 => |other| std.mem.order(u8, &ip, &other),
+                .ip6 => .lt,
+            },
+            .ip6 => |ip| switch (right_ip) {
+                .ip4 => .gt,
+                .ip6 => |other| std.mem.order(u8, &ip, &other),
+            },
+        };
+    }
+};
+
+pub const Volume = struct {
+    key: []const u8,
+    engine_name: []const u8,
+    configuration: enum { managed, external } = .managed,
+};
+
+pub const Mount = struct {
+    source: union(enum) {
+        volume_index: usize,
+        bind: []const u8,
+    },
+    /// A canonical, absolute POSIX container path other than `/`.
+    target: []const u8,
+    read_only: bool = false,
+};
+
 pub const Service = struct {
     name: []const u8,
     image: []const u8,
     command: ?[]const []const u8 = null,
     environment: []EnvironmentEntry = &.{},
     networks: []const NetworkAttachment,
+    restart: RestartPolicy = .no,
+    ports: []const Port = &.{},
+    mounts: []const Mount = &.{},
 };
 
 pub const ManagedNetwork = struct {
@@ -36,6 +100,7 @@ pub const Project = struct {
     name: []const u8,
     services: []const Service,
     networks: []const Network,
+    volumes: []const Volume = &.{},
 
     pub fn validate(self: Project) !void {
         if (!isValidProjectName(self.name))
@@ -58,6 +123,22 @@ pub const Project = struct {
                     if (!std.mem.eql(u8, managed.driver, "bridge")) return error.UnsupportedNetworkDriver;
                 },
                 .external => {},
+            }
+        }
+
+        for (self.volumes, 0..) |volume, index| {
+            const name = volume.engine_name;
+            if (!isValidName(volume.key) or name.len < 2 or !isValidName(name) or
+                !std.ascii.isAlphanumeric(name[0]))
+            {
+                return error.InvalidVolumeName;
+            }
+            for (self.volumes[0..index]) |previous| {
+                if (std.mem.eql(u8, previous.key, volume.key) or
+                    std.mem.eql(u8, previous.engine_name, name))
+                {
+                    return error.DuplicateVolumeNames;
+                }
             }
         }
 
@@ -96,6 +177,27 @@ pub const Project = struct {
                 }
             }
 
+            for (service.ports, 0..) |port, i| {
+                if (port.target == 0) return error.InvalidPort;
+                for (service.ports[0..i]) |previous| {
+                    if (port.order(previous) == .eq) return error.DuplicatePort;
+                }
+            }
+
+            for (service.mounts, 0..) |mount, i| {
+                if (!isCanonicalMountTarget(mount.target)) return error.InvalidMountTarget;
+                switch (mount.source) {
+                    .volume_index => |volume| if (volume >= self.volumes.len)
+                        return error.UnknownVolume,
+                    .bind => |path| if (!isAbsoluteMountPath(path))
+                        return error.InvalidBindSource,
+                }
+                for (service.mounts[0..i]) |previous| {
+                    if (std.mem.eql(u8, previous.target, mount.target))
+                        return error.DuplicateMountTarget;
+                }
+            }
+
             if (service.networks.len == 0)
                 return error.NoServiceNetwork;
 
@@ -123,6 +225,20 @@ pub const LoadedProject = struct {
         self.* = undefined;
     }
 };
+
+pub fn isAbsoluteMountPath(path: []const u8) bool {
+    return std.fs.path.isAbsolutePosix(path) and std.mem.findAny(u8, path, "\x00\\") == null;
+}
+
+fn isCanonicalMountTarget(path: []const u8) bool {
+    if (path.len <= 1 or !isAbsoluteMountPath(path)) return false;
+    var parts = std.mem.splitScalar(u8, path[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
+            return false;
+    }
+    return true;
+}
 
 pub fn isValidName(name: []const u8) bool {
     if (name.len == 0) return false;

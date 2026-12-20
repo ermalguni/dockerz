@@ -9,6 +9,19 @@ pub const Labels = struct {
     service: []const u8 = "com.docker.compose.service",
     network: []const u8 = "com.docker.compose.network",
     hash: []const u8 = "com.dockerz.config-hash",
+    volume: []const u8 = "com.docker.compose.volume",
+
+    pub fn validate(self: Labels) !void {
+        const keys = [_][]const u8{
+            self.managed, self.project, self.service, self.network, self.hash, self.volume,
+        };
+        for (keys, 0..) |key, index| {
+            if (key.len == 0) return error.InvalidOwnershipLabels;
+            for (keys[0..index]) |previous| {
+                if (std.mem.eql(u8, key, previous)) return error.InvalidOwnershipLabels;
+            }
+        }
+    }
 };
 
 pub fn stringField(value: Value, key: []const u8) ?[]const u8 {

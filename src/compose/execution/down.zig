@@ -5,26 +5,50 @@ const Report = @import("report.zig").Report;
 const composeModel = @import("../model.zig");
 const cleanup = @import("cleanup.zig");
 const ownership = @import("ownership.zig");
+const volumes = @import("volumes.zig");
 
 const isOwned = ownership.isOwned;
 
 const removeContainer = cleanup.removeContainer;
 const removeNetwork = cleanup.removeNetwork;
 
+const Target = union(enum) {
+    project_name: []const u8,
+    with_volumes: composeModel.Project,
+};
+
 pub fn down(
     client: *Client,
-    project_name: []const u8,
+    target: Target,
     options: Options,
 ) Report {
     var report: Report = .{
         .arena = .init(client.allocator),
     };
 
-    destroy(client, project_name, options, &report) catch |err| {
-        report.failure = err;
+    teardown(client, target, options, &report) catch |err| {
+        if (report.failure == null) report.failure = err;
     };
 
     return report;
+}
+
+fn teardown(client: *Client, target: Target, options: Options, report: *Report) !void {
+    const name = switch (target) {
+        .project_name => |name| blk: {
+            if (!composeModel.isValidProjectName(name)) return error.InvalidProjectName;
+            break :blk name;
+        },
+        .with_volumes => |project| blk: {
+            try project.validate();
+            if (project.volumes.len != 0) try options.labels.validate();
+            break :blk project.name;
+        },
+    };
+
+    const containers_removed = try destroy(client, name, options, report);
+    if (containers_removed and target == .with_volumes)
+        try volumes.removeDeclared(client, target.with_volumes, options.labels, report);
 }
 
 fn destroy(
@@ -32,10 +56,7 @@ fn destroy(
     project_name: []const u8,
     options: Options,
     report: *Report,
-) !void {
-    if (!composeModel.isValidProjectName(project_name))
-        return error.InvalidProjectName;
-
+) !bool {
     const a = report.arena.allocator();
     const labels = options.labels;
 
@@ -109,8 +130,10 @@ fn destroy(
     for (container_ids[0..nc]) |id| {
         removeContainer(client, id, options, report);
     }
+    const containers_removed = report.cleanup_errors.items.len == 0;
 
     for (network_ids[0..nn]) |id| {
         removeNetwork(client, id, report);
     }
+    return containers_removed;
 }

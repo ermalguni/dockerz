@@ -38,9 +38,10 @@ pub fn build(b: *std.Build) void {
     );
     dockerz.addOptions("test_options", test_options);
 
-    // tests
+    const test_filter = b.option([]const u8, "test-filter", "Run tests matching this substring");
     const tests = b.addTest(.{
         .root_module = dockerz,
+        .filters = if (test_filter) |filter| &.{filter} else &.{},
     });
     const run_tests = b.addRunArtifact(tests);
 

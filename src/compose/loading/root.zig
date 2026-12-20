@@ -8,12 +8,15 @@ const findNetworkIndex = @import("networks.zig").findNetworkIndex;
 const mappingOrEmpty = @import("yaml.zig").mappingOrEmpty;
 const parseNetwork = @import("networks.zig").parseNetwork;
 const parseService = @import("services.zig").parseService;
+const parseVolumes = @import("volumes.zig").parseVolumes;
 const referencesDefaultNetwork = @import("networks.zig").referencesDefaultNetwork;
 const scalar = @import("yaml.zig").scalar;
 
 pub const Options = struct {
     name: ?[]const u8 = null,
     fallback_name: ?[]const u8 = null,
+    /// Absolute daemon-host path used to resolve relative bind sources.
+    bind_base_dir: ?[]const u8 = null,
 };
 
 pub fn load(
@@ -25,6 +28,7 @@ pub fn load(
         "name",
         "services",
         "networks",
+        "volumes",
         "version",
     };
 
@@ -73,6 +77,8 @@ pub fn load(
         );
     }
 
+    const volumes = try parseVolumes(allocator, name, root.get("volumes") orelse .null);
+
     // services
     const services_map = (root.get("services") orelse return error.MissingServices).asMap() orelse return error.ExpectedMap;
     const services = try allocator.alloc(
@@ -111,6 +117,7 @@ pub fn load(
             entry.key_ptr.*,
             entry.value_ptr.*,
             networks.items,
+            .{ .volumes = volumes, .bind_base_dir = options.bind_base_dir },
         );
         service_index += 1;
     }
@@ -119,6 +126,7 @@ pub fn load(
         .name = name,
         .services = services,
         .networks = networks.items,
+        .volumes = volumes,
     };
 
     try project.validate();
@@ -173,4 +181,254 @@ test "explicit default resolves before implicit user and owns source data" {
         "demo_default",
         project.networks[explicit].engine_name,
     );
+}
+
+test "Compose restart loader accepts supported policies and normalizes unlimited retries" {
+    const cases = [_]struct { field: []const u8, policy: model.RestartPolicy }{
+        .{ .field = "", .policy = .no },
+        .{ .field = "    restart: \"no\"\n", .policy = .no },
+        .{ .field = "    restart: always\n", .policy = .always },
+        .{ .field = "    restart: unless-stopped\n", .policy = .unless_stopped },
+        .{ .field = "    restart: on-failure\n", .policy = .{ .on_failure = null } },
+        .{ .field = "    restart: on-failure:0\n", .policy = .{ .on_failure = null } },
+        .{ .field = "    restart: \"on-failure:3\"\n", .policy = .{ .on_failure = 3 } },
+        .{ .field = "    restart: on-failure:4294967295\n", .policy = .{
+            .on_failure = std.math.maxInt(u32),
+        } },
+    };
+
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        const source = try allocator.print(
+            "name: demo\nservices:\n  web:\n    image: nginx\n{s}",
+            .{case.field},
+        );
+        defer allocator.free(source);
+        var loaded = try load(allocator, source, .{});
+        defer loaded.deinit();
+        try std.testing.expectEqualDeep(case.policy, loaded.value.services[0].restart);
+    }
+}
+
+test "Compose restart loader rejects malformed policies" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "unknown",
+        "always:3",
+        "\"on-failure:\"",
+        "on-failure:-1",
+        "on-failure:+1",
+        "on-failure:1_0",
+        "on-failure:4294967296",
+        "\"\"",
+        "null",
+        "[always]",
+    }) |text| {
+        const source = try allocator.print(
+            "name: demo\nservices:\n  web:\n    image: nginx\n    restart: {s}\n",
+            .{text},
+        );
+        defer allocator.free(source);
+        try std.testing.expectError(error.InvalidRestartPolicy, load(allocator, source, .{}));
+    }
+}
+
+test "Compose ports loader normalizes short and long publishing syntax" {
+    var loaded = try load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: nginx
+        \\    ports:
+        \\      - 80
+        \\      - "65535:443"
+        \\      - "127.0.0.1:8080:80/tcp"
+        \\      - "[0:0:0:0:0:0:0:1]:0:53/udp"
+        \\      - "::1:5353:53/udp"
+        \\  alternate:
+        \\    image: nginx
+        \\    ports:
+        \\      - target: 80
+        \\      - target: 443
+        \\        published: "65535"
+        \\      - target: 80
+        \\        published: 8080
+        \\        host_ip: 127.0.0.1
+        \\      - target: 53
+        \\        published: 0
+        \\        host_ip: "::1"
+        \\        protocol: udp
+        \\      - target: 53
+        \\        published: 5353
+        \\        host_ip: "::1"
+        \\        protocol: udp
+    , .{});
+    defer loaded.deinit();
+    const loopback: model.Port.HostIp = .{ .ip6 = @as([15]u8, @splat(0)) ++ [1]u8{1} };
+    const expected: []const model.Port = &.{
+        .{ .target = 80 },
+        .{ .target = 443, .published = 65535 },
+        .{ .target = 80, .published = 8080, .host_ip = .{ .ip4 = .{ 127, 0, 0, 1 } } },
+        .{ .target = 53, .protocol = .udp, .host_ip = loopback },
+        .{ .target = 53, .published = 5353, .protocol = .udp, .host_ip = loopback },
+    };
+    try std.testing.expectEqualDeep(expected, loaded.value.services[0].ports);
+    try std.testing.expectEqualDeep(expected, loaded.value.services[1].ports);
+}
+
+test "Compose ports loader rejects malformed, unsupported, and duplicate bindings" {
+    const cases = [_]struct { field: []const u8, err: anyerror = error.InvalidPort }{
+        .{ .field = "    ports: 80\n", .err = error.InvalidPorts },
+        .{ .field = "    ports:\n      - \"0\"\n" },
+        .{ .field = "    ports:\n      - \"65536:80\"\n" },
+        .{ .field = "    ports:\n      - \"80:65536\"\n" },
+        .{ .field = "    ports:\n      - \"8000-8001:80\"\n" },
+        .{ .field = "    ports:\n      - \"80/sctp\"\n" },
+        .{ .field = "    ports:\n      - \"[::1:8080:80\"\n" },
+        .{ .field = "    ports:\n      - \"bad-host:8080:80\"\n" },
+        .{ .field = "    ports:\n      - \"127.0.0.1:8080:\"\n" },
+        .{ .field = "    ports:\n      - published: 8080\n" },
+        .{ .field = "    ports:\n      - target: 80\n        host_ip: \"fe80::1%lo\"\n" },
+        .{
+            .field = "    ports:\n      - target: 80\n        mode: ingress\n",
+            .err = error.UnsupportedComposeField,
+        },
+        .{
+            .field = "    ports:\n      - \"80\"\n      - target: 80\n        published: 0\n",
+            .err = error.DuplicatePort,
+        },
+        .{
+            .field = "    ports:\n      - \"[::1]:8080:80\"\n      - \"[0:0:0:0:0:0:0:1]:8080:80\"\n",
+            .err = error.DuplicatePort,
+        },
+    };
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        const source = try allocator.print(
+            "name: demo\nservices:\n  web:\n    image: nginx\n{s}",
+            .{case.field},
+        );
+        defer allocator.free(source);
+        try std.testing.expectError(case.err, load(allocator, source, .{}));
+    }
+}
+
+test "Compose volumes loader owns names and normalizes mounts for multiple services" {
+    const allocator = std.testing.allocator;
+    const source = try allocator.dupe(u8,
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    image: alpine
+        \\    volumes:
+        \\      - "data:/var/lib/data"
+        \\      - "./config:/etc/app/:ro"
+        \\      - type: volume
+        \\        source: shared
+        \\        target: /export
+        \\        read_only: true
+        \\  reader:
+        \\    image: alpine
+        \\    volumes:
+        \\      - type: bind
+        \\        source: ../backup
+        \\        target: /backup
+        \\      - "data:/incoming:ro"
+        \\      - "/absolute/input:/input:rw"
+        \\volumes:
+        \\  data:
+        \\  shared:
+        \\    name: shared_volume
+        \\    external: true
+        \\  cache:
+        \\    driver: local
+        \\    name: named_cache
+        \\  archive:
+        \\    external: true
+    );
+    const result = load(allocator, source, .{ .bind_base_dir = "/project/app/" });
+    allocator.free(source);
+    var loaded = try result;
+    defer loaded.deinit();
+
+    try std.testing.expectEqualDeep(@as([]const model.Volume, &.{
+        .{ .key = "data", .engine_name = "demo_data" },
+        .{ .key = "shared", .engine_name = "shared_volume", .configuration = .external },
+        .{ .key = "cache", .engine_name = "named_cache" },
+        .{ .key = "archive", .engine_name = "archive", .configuration = .external },
+    }), loaded.value.volumes);
+    try std.testing.expectEqualDeep(@as([]const model.Mount, &.{
+        .{ .source = .{ .volume_index = 0 }, .target = "/var/lib/data" },
+        .{ .source = .{ .bind = "/project/app/config" }, .target = "/etc/app", .read_only = true },
+        .{ .source = .{ .volume_index = 1 }, .target = "/export", .read_only = true },
+    }), loaded.value.services[0].mounts);
+    try std.testing.expectEqualDeep(@as([]const model.Mount, &.{
+        .{ .source = .{ .bind = "/project/backup" }, .target = "/backup" },
+        .{ .source = .{ .volume_index = 0 }, .target = "/incoming", .read_only = true },
+        .{ .source = .{ .bind = "/absolute/input" }, .target = "/input" },
+    }), loaded.value.services[1].mounts);
+}
+
+test "Compose volumes loader rejects unsafe or unsupported declarations" {
+    const mount_field = "    volumes:\n";
+    const declarations = "volumes:\n  data:\n";
+    const cases = [_]struct {
+        body: []const u8,
+        err: anyerror,
+        base: ?[]const u8 = null,
+    }{
+        .{ .body = mount_field ++ "      - \"/data\"\n", .err = error.InvalidMount },
+        .{ .body = mount_field ++ "      - \"missing:/data\"\n", .err = error.UnknownVolume },
+        .{
+            .body = mount_field ++ "      - \"data:/data:z\"\n" ++ declarations,
+            .err = error.InvalidMountMode,
+        },
+        .{
+            .body = mount_field ++ "      - \"data:relative\"\n" ++ declarations,
+            .err = error.InvalidMountTarget,
+        },
+        .{
+            .body = mount_field ++ "      - \"data:/data/..\"\n" ++ declarations,
+            .err = error.InvalidMountTarget,
+        },
+        .{
+            .body = mount_field ++ "      - \"data:/data\"\n      - \"/path:/data/.\"\n" ++ declarations,
+            .err = error.DuplicateMountTarget,
+        },
+        .{ .body = mount_field ++ "      - \"./data:/data\"\n", .err = error.MissingBindBaseDir },
+        .{
+            .body = mount_field ++ "      - \"./data:/data\"\n",
+            .base = "relative",
+            .err = error.InvalidBindBaseDir,
+        },
+        .{
+            .body = "volumes:\n  data:\n    external: true\n    driver: local\n",
+            .err = error.InvalidExternalVolume,
+        },
+        .{
+            .body = "volumes:\n  data:\n    driver: custom\n",
+            .err = error.UnsupportedVolumeDriver,
+        },
+        .{
+            .body = "volumes:\n  data:\n    driver_opts:\n      type: nfs\n",
+            .err = error.UnsupportedComposeField,
+        },
+        .{
+            .body = "volumes:\n  data:\n    name: _invalid\n",
+            .err = error.InvalidVolumeName,
+        },
+        .{
+            .body = declarations ++ "  other:\n    name: demo_data\n",
+            .err = error.DuplicateVolumeNames,
+        },
+    };
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        const source = try allocator.print(
+            "name: demo\nservices:\n  job:\n    image: alpine\n{s}",
+            .{case.body},
+        );
+        defer allocator.free(source);
+        try std.testing.expectError(case.err, load(allocator, source, .{ .bind_base_dir = case.base }));
+    }
 }

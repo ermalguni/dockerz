@@ -2,6 +2,8 @@ const std = @import("std");
 const Yaml = @import("yaml").Yaml;
 const model = @import("../model.zig");
 const interpolation = @import("interpolation.zig");
+const ports = @import("ports.zig");
+const volumes = @import("volumes.zig");
 
 const scalar = @import("yaml.zig").scalar;
 const checkFields = @import("yaml.zig").checkFields;
@@ -74,6 +76,7 @@ pub fn parseService(
     name: []const u8,
     value: Yaml.Value,
     networks: []model.Network,
+    mount_options: volumes.MountOptions,
 ) !model.Service {
     const map = value.asMap() orelse return error.ExpectedMapping;
 
@@ -85,6 +88,9 @@ pub fn parseService(
             "network",
             "environment",
             "networks",
+            "restart",
+            "ports",
+            "volumes",
         },
     );
 
@@ -106,7 +112,31 @@ pub fn parseService(
             map.get("networks"),
             networks,
         ),
+        .restart = if (map.get("restart")) |v| try parseRestart(v) else .no,
+        .ports = if (map.get("ports")) |v| try ports.parse(allocator, v) else &.{},
+        .mounts = if (map.get("volumes")) |v|
+            try volumes.parseMounts(allocator, v, mount_options)
+        else
+            &.{},
     };
+}
+
+fn parseRestart(value: Yaml.Value) !model.RestartPolicy {
+    const text = value.asScalar() orelse return error.InvalidRestartPolicy;
+    if (std.mem.eql(u8, text, "no")) return .no;
+    if (std.mem.eql(u8, text, "always")) return .always;
+    if (std.mem.eql(u8, text, "unless-stopped")) return .unless_stopped;
+    if (std.mem.eql(u8, text, "on-failure")) return .{ .on_failure = null };
+
+    const prefix = "on-failure:";
+    if (!std.mem.startsWith(u8, text, prefix)) return error.InvalidRestartPolicy;
+    const digits = text[prefix.len..];
+    if (digits.len == 0) return error.InvalidRestartPolicy;
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) return error.InvalidRestartPolicy;
+    }
+    const retries = std.fmt.parseInt(u32, digits, 10) catch return error.InvalidRestartPolicy;
+    return .{ .on_failure = if (retries == 0) null else retries };
 }
 
 fn parseCommand(

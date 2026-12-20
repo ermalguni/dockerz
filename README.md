@@ -8,14 +8,53 @@ The Compose loader accepts a single YAML document from memory and returns an are
 
 Supported fields:
 
-- Project: `name`, `services`, `networks`.
-- Service: `image`, `command`, `environment`, `networks`.
+- Project: `name`, `services`, `networks`, `volumes`.
+- Service: `image`, `command`, `environment`, `networks`, `restart`, `ports`, `volumes`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
+- Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
 
 Each service requires an image. Managed networks currently support only the `bridge` driver. External networks reference existing Docker networks; loading does not check their existence.
 
 Commands accept string or list form. Environment entries and service networks accept mapping or list form. Services without explicit network attachments use the default network.
+
+`restart` accepts `"no"` (the default), `always`, `unless-stopped`, `on-failure`,
+or `on-failure:N` (for example, `on-failure:3`). An omitted or zero retry limit
+allows unlimited retries. Docker applies this policy when the container exits.
+If an existing service container has a different restart policy, `Executor.up()`
+reports `ConfigurationChanged` rather than updating or replacing the container.
+
+`ports` publishes individual TCP or UDP ports. Use quoted short entries
+(`"127.0.0.1:8080:80/tcp"`, `"[::1]:8080:80"`, or `"80"` for an assigned
+host port), or long entries with `target` and optional `published`, `host_ip`,
+and `protocol` fields. TCP is the default. Omitting the published port or
+setting it to `0` lets Docker pick one. Omitting `host_ip` uses Docker's default
+binding, which can expose the port on all host interfaces. Port ranges and
+Swarm publishing options are not supported. Changing a published port on an
+existing service reports `ConfigurationChanged`; reordering entries does not.
+
+### Compose volumes and bind mounts
+
+Declare named volumes under top-level `volumes`. A managed volume defaults to
+`<project>_<key>`; use `name` to set the exact Docker name. An `external: true`
+volume must already exist and uses its key as the Docker name unless `name` is
+set. `up()` rejects managed name collisions and does not adopt external volumes.
+
+Service mounts accept `data:/data[:ro|rw]`, `/host/path:/target[:ro|rw]`, or long
+form with `type: volume|bind`, `source`, `target`, and optional `read_only`.
+Relative binds require an explicit `LoadOptions.bind_base_dir` on the daemon host.
+A bind source must already exist; unlike Docker Compose short syntax, dockerz
+does not create missing host directories. Anonymous mounts, Windows paths,
+driver options, and mount sub-options are not supported.
+
+Plain `Executor.down()` and failed `up()` preserve named volumes. The
+`Report.ensured_volumes` list names managed volumes confirmed by `up()`, including
+ones that already existed. To **delete volume data**, explicitly call
+`Executor.downWithVolumes(project, options)`. It removes only declared volumes
+with matching ownership labels, never forces removal, and skips volume deletion
+if a project container could not be removed. External volumes and bind paths are
+never removed. Serialize operations for the same project: Docker doesn’t provide
+an atomic inspect-and-delete operation.
 
 Project-name precedence is an explicit caller override, the document's `name`, then a caller-provided fallback. Directory-name discovery is not performed.
 
@@ -61,6 +100,7 @@ The Compose executor uses Docker labels to identify resources it manages and det
 | `project` | `com.docker.compose.project` | Project name                                             |
 | `service` | `com.docker.compose.service` | Service name; applied to containers                      |
 | `network` | `com.docker.compose.network` | Logical Compose network key; applied to managed networks |
+| `volume`  | `com.docker.compose.volume`  | Logical Compose volume key; applied to managed volumes   |
 | `hash`    | `com.dockerz.config-hash`    | Configuration hash                                       |
 
 For example, override the managed and configuration-hash keys while retaining the standard Compose keys:
@@ -91,7 +131,7 @@ These options customize label keys, not their values. Use distinct, non-empty ke
 Keep label configuration consistent across application runs. Changing keys does not migrate or relabel existing resources: `up()` may report ownership collisions or configuration changes, and `down()` may no
 longer discover resources created with previous keys.
 
-External networks are not labeled or adopted as managed resources.
+External networks and volumes are not labeled or adopted as managed resources.
 
 ## Public API
 

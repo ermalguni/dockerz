@@ -7,6 +7,7 @@ const cleanup = @import("cleanup.zig");
 const resolveImage = @import("images.zig").resolveImage;
 const ownership = @import("ownership.zig");
 const configuration = @import("configuration.zig");
+const volumes = @import("volumes.zig");
 const containers = @import("../../engine/containers/root.zig");
 
 const Value = std.json.Value;
@@ -74,6 +75,7 @@ fn apply(
     try project.validate();
 
     const labels = options.labels;
+    const missing_volumes = try volumes.prepare(client, project, labels, report);
     const network_label = labels.network;
     const hash_label = labels.hash;
     const service_label = labels.service;
@@ -163,7 +165,10 @@ fn apply(
             project.networks,
         );
 
-        const hash = try digest(a, .{
+        const restart = configuration.restartPolicy(service.restart);
+        const ports = try configuration.canonicalPorts(a, service.ports);
+        const mounts = try configuration.configureMounts(a, service.mounts, project.volumes);
+        const identity = .{
             project.name,
             service.name,
             service.image,
@@ -171,7 +176,16 @@ fn apply(
             service.command,
             env,
             attachments,
-        });
+        };
+        // Keep the existing identity for services without mounts.
+        const hash = if (mounts) |configured|
+            try digest(a, identity ++ .{.{ .mounts = configured, .ports = ports, .restart = restart }})
+        else if (ports.len != 0)
+            try digest(a, identity ++ .{.{ .ports = ports, .restart = restart }})
+        else if (restart) |policy|
+            try digest(a, identity ++ .{policy})
+        else
+            try digest(a, identity);
 
         var endpoints: Value = .{ .object = .{} };
 
@@ -195,6 +209,11 @@ fn apply(
             "NetworkMode",
             .{ .string = attachments[0].name },
         );
+        if (restart) |policy| {
+            try host.object.put(a, "RestartPolicy", try policy.toJson(a));
+        }
+        const exposed_ports = try configuration.configurePorts(a, ports, &host);
+        if (mounts) |configured| try host.object.put(a, "Mounts", configured);
 
         plan.* = .{
             .name = try a.print(
@@ -208,6 +227,7 @@ fn apply(
                     .Image = image,
                     .Cmd = service.command,
                     .Env = env,
+                    .ExposedPorts = exposed_ports,
                     .Labels = try setLabels(
                         labels,
                         a,
@@ -248,6 +268,7 @@ fn apply(
             return error.ConfigurationChanged;
         }
 
+        try configuration.checkRestartPolicy(value.HostConfig, restart);
         try checkAttachments(value, service, project, networks);
 
         plan.id = try a.dupe(
@@ -255,6 +276,9 @@ fn apply(
             value.Id orelse return error.InvalidDaemonResponse,
         );
     }
+
+    // Leave named volume data intact if bring-up fails after this point.
+    try volumes.create(client, project.name, labels, missing_volumes, report);
 
     for (project.networks, networks) |network, *plan| {
         if (plan.id != null) continue;

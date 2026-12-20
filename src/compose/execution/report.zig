@@ -2,10 +2,12 @@ const std = @import("std");
 const dockerApiModel = @import("../../engine/generated/models.zig");
 
 pub const CleanupError = struct {
-    kind: enum { container, network },
+    kind: enum { container, network, volume },
     id: []const u8,
-    operation: enum { stop, remove },
+    operation: Operation,
     err: anyerror,
+
+    pub const Operation = enum { stop, remove, inspect };
 };
 
 pub const Report = struct {
@@ -15,6 +17,8 @@ pub const Report = struct {
 
     created_containers: std.ArrayList(std.json.Parsed(dockerApiModel.ContainerCreateResponse)) = .empty,
     created_networks: std.ArrayList(std.json.Parsed(dockerApiModel.NetworkCreateResponse)) = .empty,
+    /// Report-owned names of managed volumes verified or ensured by up.
+    ensured_volumes: std.ArrayList([]const u8) = .empty,
 
     pub fn deinit(self: *Report) void {
         for (self.created_containers.items) |container| container.deinit();

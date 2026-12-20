@@ -7,6 +7,10 @@ const execution = @import("execution/root.zig");
 pub const Project = model.Project;
 pub const LoadedProject = model.LoadedProject;
 pub const Service = model.Service;
+pub const RestartPolicy = model.RestartPolicy;
+pub const Port = model.Port;
+pub const Volume = model.Volume;
+pub const Mount = model.Mount;
 pub const Network = model.Network;
 pub const NetworkAttachment = model.NetworkAttachment;
 pub const EnvironmentEntry = model.EnvironmentEntry;
@@ -27,4 +31,5 @@ test {
 
     _ = @import("execution/configuration.zig");
     _ = @import("execution/ownership.zig");
+    _ = @import("execution/executor_test.zig");
 }

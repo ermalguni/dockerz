@@ -23,6 +23,15 @@ pub const Executor = struct {
         project_name: []const u8,
         options: Options,
     ) Report {
-        return down_impl.down(self.client, project_name, options);
+        return down_impl.down(self.client, .{ .project_name = project_name }, options);
+    }
+
+    /// Also deletes the project's declared, owned managed volumes after container removal.
+    pub fn downWithVolumes(
+        self: Executor,
+        project: composeModel.Project,
+        options: Options,
+    ) Report {
+        return down_impl.down(self.client, .{ .with_volumes = project }, options);
     }
 };

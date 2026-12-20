@@ -35,6 +35,137 @@ pub fn digest(a: Allocator, value: anytype) ![]const u8 {
     });
 }
 
+const EngineRestartPolicy = struct {
+    name: []const u8,
+    maximum_retry_count: u32 = 0,
+
+    pub fn toJson(self: EngineRestartPolicy, a: Allocator) !Value {
+        var result: Value = .{ .object = .empty };
+        try result.object.put(a, "Name", .{ .string = self.name });
+        try result.object.put(a, "MaximumRetryCount", .{ .integer = self.maximum_retry_count });
+        return result;
+    }
+};
+
+pub fn restartPolicy(policy: composeModel.RestartPolicy) ?EngineRestartPolicy {
+    return switch (policy) {
+        .no => null,
+        .always => .{ .name = "always" },
+        .unless_stopped => .{ .name = "unless-stopped" },
+        .on_failure => |retries| .{ .name = "on-failure", .maximum_retry_count = retries orelse 0 },
+    };
+}
+
+pub fn checkRestartPolicy(host: ?Value, expected: ?EngineRestartPolicy) !void {
+    const actual = if (host) |value| switch (value) {
+        .object => value.object.get("RestartPolicy") orelse Value.null,
+        .null => Value.null,
+        else => return error.ConfigurationChanged,
+    } else Value.null;
+
+    const name: []const u8, const retries: i64 = switch (actual) {
+        .null => .{ "", 0 },
+        .object => .{
+            if (actual.object.get("Name")) |field| switch (field) {
+                .string => field.string,
+                else => return error.ConfigurationChanged,
+            } else "",
+            if (actual.object.get("MaximumRetryCount")) |field| switch (field) {
+                .integer => field.integer,
+                else => return error.ConfigurationChanged,
+            } else 0,
+        },
+        else => return error.ConfigurationChanged,
+    };
+
+    if (expected) |policy| {
+        if (!eq(name, policy.name) or retries != policy.maximum_retry_count)
+            return error.ConfigurationChanged;
+    } else if ((name.len != 0 and !eq(name, "no")) or retries != 0) {
+        return error.ConfigurationChanged;
+    }
+}
+
+pub fn canonicalPorts(a: Allocator, ports: []const composeModel.Port) ![]const composeModel.Port {
+    for (ports, 0..) |port, index| {
+        if (port.published == 0 or (index != 0 and ports[index - 1].order(port) == .gt)) break;
+    } else return ports;
+
+    const sorted = try a.dupe(composeModel.Port, ports);
+    for (sorted) |*port| {
+        if (port.published == 0) port.published = null;
+    }
+    std.mem.sort(composeModel.Port, sorted, {}, struct {
+        fn less(_: void, left: composeModel.Port, right: composeModel.Port) bool {
+            return left.order(right) == .lt;
+        }
+    }.less);
+    return sorted;
+}
+
+pub fn configurePorts(a: Allocator, ports: []const composeModel.Port, host: *Value) !?Value {
+    if (ports.len == 0) return null;
+
+    var exposed: Value = .{ .object = .empty };
+    var bindings: Value = .{ .object = .empty };
+    var index: usize = 0;
+    while (index < ports.len) {
+        const first = ports[index];
+        const key = try a.print("{d}/{s}", .{ first.target, @tagName(first.protocol) });
+        var group: std.json.Array = .init(a);
+        while (index < ports.len) : (index += 1) {
+            const port = ports[index];
+            if (port.target != first.target or port.protocol != first.protocol) break;
+            var binding: Value = .{ .object = .empty };
+            const host_ip = if (port.host_ip) |address| try formatHostIp(a, address) else "";
+            const host_port = if (port.published) |number| try a.print("{d}", .{number}) else "";
+            try binding.object.put(a, "HostIp", .{ .string = host_ip });
+            try binding.object.put(a, "HostPort", .{ .string = host_port });
+            try group.append(binding);
+        }
+        try exposed.object.put(a, key, .{ .object = .empty });
+        try bindings.object.put(a, key, .{ .array = group });
+    }
+
+    try host.object.put(a, "PortBindings", bindings);
+    return exposed;
+}
+
+fn formatHostIp(a: Allocator, address: composeModel.Port.HostIp) ![]const u8 {
+    return switch (address) {
+        .ip4 => |ip| a.print("{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }),
+        .ip6 => |ip| a.print("{f}", .{std.Io.net.Ip6Address.Unresolved{
+            .bytes = ip,
+            .interface_name = null,
+        }}),
+    };
+}
+
+pub fn configureMounts(
+    a: Allocator,
+    mounts: []const composeModel.Mount,
+    volumes: []const composeModel.Volume,
+) !?Value {
+    if (mounts.len == 0) return null;
+
+    var wire: std.json.Array = .init(a);
+    try wire.ensureTotalCapacity(mounts.len);
+    for (mounts) |mount| {
+        const kind: []const u8, const source: []const u8 = switch (mount.source) {
+            .volume_index => |index| .{ "volume", volumes[index].engine_name },
+            .bind => |path| .{ "bind", path },
+        };
+        var entry: Value = .{ .object = .empty };
+        try entry.object.ensureTotalCapacity(a, 4);
+        entry.object.putAssumeCapacity("Type", .{ .string = kind });
+        entry.object.putAssumeCapacity("Source", .{ .string = source });
+        entry.object.putAssumeCapacity("Target", .{ .string = mount.target });
+        entry.object.putAssumeCapacity("ReadOnly", .{ .bool = mount.read_only });
+        wire.appendAssumeCapacity(entry);
+    }
+    return .{ .array = wire };
+}
+
 pub fn lessString(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.lessThan(u8, left, right);
 }
