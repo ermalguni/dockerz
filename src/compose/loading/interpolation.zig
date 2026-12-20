@@ -1,9 +1,18 @@
 const std = @import("std");
-const model = @import("../model.zig");
+pub const Variable = struct {
+    name: []const u8,
+    value: []const u8,
+};
 
 pub const Diagnostic = struct {
     buffer: [1024]u8 = undefined,
     len: usize = 0,
+    field_buffer: [1024]u8 = undefined,
+    field_len: usize = 0,
+
+    pub fn fieldPath(self: *const Diagnostic) []const u8 {
+        return self.field_buffer[0..self.field_len];
+    }
 
     pub fn text(self: *const Diagnostic) []const u8 {
         return self.buffer[0..self.len];
@@ -18,14 +27,17 @@ pub const Diagnostic = struct {
             &self.buffer,
             fmt,
             args,
-        ) catch self.buffer[0..];
+        ) catch {
+            self.len = 0;
+            return;
+        };
 
         self.len = message.len;
     }
 };
 
 pub fn lookup(
-    environment: []const model.EnvironmentEntry,
+    environment: []const Variable,
     name: []const u8,
 ) ?[]const u8 {
     for (environment) |entry| {
@@ -39,7 +51,7 @@ pub fn lookup(
 pub fn expand(
     allocator: std.mem.Allocator,
     input: []const u8,
-    environment: []const model.EnvironmentEntry,
+    environment: []const Variable,
     diagnostic: ?*Diagnostic,
 ) ![]const u8 {
     if (diagnostic) |d| d.len = 0;
@@ -47,16 +59,27 @@ pub fn expand(
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
 
-    try expandInto(
+    expandInto(
         allocator,
         input,
         environment,
         diagnostic,
         &output,
         0,
-    );
+        0,
+    ) catch |err| {
+        if (diagnostic) |d| {
+            if (d.len == 0) d.set("{s}", .{@errorName(err)});
+        }
+        return err;
+    };
 
     return output.toOwnedSlice(allocator);
+}
+
+fn invalidExpression(diagnostic: ?*Diagnostic, offset: usize) error{InvalidInterpolation} {
+    if (diagnostic) |d| d.set("invalid variable expression at byte {d}", .{offset});
+    return error.InvalidInterpolation;
 }
 
 fn nameStart(character: u8) bool {
@@ -81,10 +104,11 @@ fn append(
 fn expandInto(
     allocator: std.mem.Allocator,
     input: []const u8,
-    environment: []const model.EnvironmentEntry,
+    environment: []const Variable,
     diagnostic: ?*Diagnostic,
     output: *std.ArrayList(u8),
     depth: usize,
+    base_offset: usize,
 ) anyerror!void {
     if (depth > 32) return error.InterpolationTooDeep;
 
@@ -100,6 +124,7 @@ fn expandInto(
             continue;
         }
 
+        const expression_offset = base_offset + i;
         i += 1;
 
         if (i < input.len and input[i] == '$') {
@@ -117,14 +142,7 @@ fn expandInto(
                 continue;
             }
 
-            if (diagnostic) |d| {
-                d.set(
-                    "invalid variable expression near byte {d}; use $$ for a literal dollar",
-                    .{i},
-                );
-            }
-
-            return error.InvalidInterpolation;
+            return invalidExpression(diagnostic, expression_offset);
         }
 
         const start = i;
@@ -133,30 +151,15 @@ fn expandInto(
         const name = input[start..i];
         const value = lookup(environment, name);
 
-        if (!braced) {
-            if (value == null) {
-                std.log.warn(
-                    "Compose variable '{s}' is unset; substituting an empty string",
-                    .{name},
-                );
-            }
+        if (braced and i == input.len) return invalidExpression(diagnostic, expression_offset);
 
-            try append(allocator, output, value orelse "");
-            continue;
-        }
-
-        if (i == input.len) return error.InvalidInterpolation;
-
-        if (input[i] == '}') {
-            if (value == null) {
-                std.log.warn(
-                    "Compose variable '{s}' is unset; substituting an empty string",
-                    .{name},
-                );
-            }
-
-            try append(allocator, output, value orelse "");
-            i += 1;
+        if (!braced or input[i] == '}') {
+            const resolved = value orelse {
+                if (diagnostic) |d| d.set("missing variable {s} at byte {d}", .{ name, expression_offset });
+                return error.MissingVariable;
+            };
+            try append(allocator, output, resolved);
+            if (braced) i += 1;
             continue;
         }
 
@@ -166,7 +169,7 @@ fn expandInto(
         if (i == input.len or
             std.mem.findScalar(u8, "-?+", input[i]) == null)
         {
-            return error.InvalidInterpolation;
+            return invalidExpression(diagnostic, expression_offset);
         }
 
         const operator = input[i];
@@ -201,7 +204,7 @@ fn expandInto(
             }
         }
 
-        if (i == input.len) return error.InvalidInterpolation;
+        if (i == input.len) return invalidExpression(diagnostic, expression_offset);
 
         const word = input[word_start..i];
         i += 1;
@@ -220,6 +223,7 @@ fn expandInto(
                     diagnostic,
                     output,
                     depth + 1,
+                    base_offset + word_start,
                 );
             },
             '+' => if (present) {
@@ -230,41 +234,52 @@ fn expandInto(
                     diagnostic,
                     output,
                     depth + 1,
+                    base_offset + word_start,
                 );
             },
             '?' => if (present) {
                 try append(allocator, output, value.?);
             } else {
-                var message: std.ArrayList(u8) = .empty;
-                defer message.deinit(allocator);
-
-                try expandInto(
-                    allocator,
-                    word,
-                    environment,
-                    diagnostic,
-                    &message,
-                    depth + 1,
-                );
-
                 if (diagnostic) |d| {
-                    d.set(
-                        "required variable {s}: {s}",
-                        .{
-                            name,
-                            if (message.items.len == 0)
-                                "a value must be supplied explicitly"
-                            else
-                                message.items,
-                        },
-                    );
+                    d.set("required variable {s} at byte {d}", .{ name, expression_offset });
                 }
-
                 return error.RequiredVariable;
             },
             else => unreachable,
         }
     }
+}
+
+test "Compose interpolation distinguishes missing, empty, and literal values" {
+    const allocator = std.testing.allocator;
+    const variables: []const Variable = &.{
+        .{ .name = "EMPTY", .value = "" },
+        .{ .name = "SECRET", .value = "private-value" },
+    };
+    var diagnostic: Diagnostic = .{};
+    try std.testing.expectError(error.MissingVariable, expand(allocator, "$MISSING", variables, &diagnostic));
+    try std.testing.expectError(error.MissingVariable, expand(allocator, "${MISSING}", variables, &diagnostic));
+    try std.testing.expectError(error.RequiredVariable, expand(allocator, "${EMPTY:?${SECRET}}", variables, &diagnostic));
+    try std.testing.expectEqualStrings("required variable EMPTY at byte 0", diagnostic.text());
+
+    const expanded = try expand(
+        allocator,
+        "${EMPTY-default}:${EMPTY:-${MISSING-default}}:${SECRET:+set}:$$MISSING",
+        variables,
+        &diagnostic,
+    );
+    defer allocator.free(expanded);
+    try std.testing.expectEqualStrings(":default:set:$MISSING", expanded);
+    try std.testing.expectEqualStrings("", diagnostic.text());
+}
+
+test "Compose interpolation reports nested syntax offsets" {
+    var diagnostic: Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidInterpolation,
+        expand(std.testing.allocator, "x${OUTER:-${INNER!}}", &.{}, &diagnostic),
+    );
+    try std.testing.expectEqualStrings("invalid variable expression at byte 10", diagnostic.text());
 }
 
 /// Splits arguments without executing a shell or expanding variables.

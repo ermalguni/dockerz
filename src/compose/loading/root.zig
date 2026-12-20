@@ -12,11 +12,21 @@ const parseVolumes = @import("volumes.zig").parseVolumes;
 const referencesDefaultNetwork = @import("networks.zig").referencesDefaultNetwork;
 const scalar = @import("yaml.zig").scalar;
 
+pub const Variable = @import("interpolation.zig").Variable;
+
+pub const InterpolationDiagnostic = @import("interpolation.zig").Diagnostic;
+
+pub const InterpolationOptions = struct {
+    variables: []const Variable = &.{},
+    diagnostic: ?*InterpolationDiagnostic = null,
+};
+
 pub const Options = struct {
     name: ?[]const u8 = null,
     fallback_name: ?[]const u8 = null,
     /// Absolute daemon-host path used to resolve relative bind sources.
     bind_base_dir: ?[]const u8 = null,
+    interpolation: ?InterpolationOptions = null,
 };
 
 pub fn load(
@@ -36,15 +46,22 @@ pub fn load(
     errdefer arena.deinit();
     const allocator = arena.allocator();
 
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const yaml_allocator = scratch.allocator();
     var yaml: Yaml = .{ .source = source };
-    defer yaml.deinit(allocator);
-    try yaml.load(allocator);
+    defer yaml.deinit(yaml_allocator);
+    try yaml.load(yaml_allocator);
 
     if (yaml.docs.items.len != 1) return error.ExpectedOneDocument;
 
     const root = yaml.docs.items[0].asMap() orelse return error.ExpectedMapping;
 
     try checkFields(root, allowed_fields);
+
+    if (options.interpolation) |interpolation| {
+        try @import("yaml.zig").interpolate(yaml_allocator, &yaml.docs.items[0], interpolation);
+    }
 
     // the version field is discardable
     if (root.get("version")) |value| _ = try scalar(value);
@@ -135,6 +152,108 @@ pub fn load(
         .arena = arena,
         .value = project,
     };
+}
+
+test "Compose interpolation resolves values without rewriting YAML keys or extensions" {
+    const source =
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: "nginx:${TAG}"
+        \\    x-unused: "${MISSING}"
+        \\    environment:
+        \\      $KEY: "${VALUE}"
+        \\      x-feature: "${VALUE}"
+    ;
+    var loaded = try load(std.testing.allocator, source, .{
+        .interpolation = .{ .variables = &.{
+            .{ .name = "TAG", .value = "stable" },
+            .{ .name = "VALUE", .value = "a: #b\nc" },
+        } },
+    });
+    defer loaded.deinit();
+    const service = loaded.value.services[0];
+    try std.testing.expectEqualStrings("nginx:stable", service.image);
+    try std.testing.expectEqualStrings("$KEY", service.environment[0].name);
+    try std.testing.expectEqualStrings("a: #b\nc", service.environment[0].value.?);
+    try std.testing.expectEqualStrings("a: #b\nc", service.environment[1].value.?);
+}
+
+test "Compose interpolation is opt-in and reports a field path" {
+    const source =
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: "nginx:$TAG"
+    ;
+    var loaded = try load(std.testing.allocator, source, .{});
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("nginx:$TAG", loaded.value.services[0].image);
+
+    var diagnostic: InterpolationDiagnostic = .{};
+    try std.testing.expectError(error.MissingVariable, load(std.testing.allocator, source, .{
+        .interpolation = .{ .diagnostic = &diagnostic },
+    }));
+    try std.testing.expectEqualStrings("services.web.image", diagnostic.fieldPath());
+}
+
+test "Compose interpolation owns resolved data and parses resolved ports" {
+    const allocator = std.testing.allocator;
+    const source = try allocator.dupe(u8,
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: "nginx:$TAG"
+        \\    ports:
+        \\      - "${PORT:-8080}:80"
+        \\    environment:
+        \\      - TAG
+    );
+    defer allocator.free(source);
+    const tag = try allocator.dupe(u8, "stable");
+    defer allocator.free(tag);
+
+    var loaded = try load(allocator, source, .{
+        .interpolation = .{ .variables = &.{.{ .name = "TAG", .value = tag }} },
+    });
+    defer loaded.deinit();
+    @memset(source, 0);
+    @memset(tag, 0);
+
+    const service = loaded.value.services[0];
+    try std.testing.expectEqualStrings("nginx:stable", service.image);
+    try std.testing.expectEqual(8080, service.ports[0].published.?);
+    try std.testing.expectEqual(80, service.ports[0].target);
+    try std.testing.expectEqual(null, service.environment[0].value);
+}
+
+test "Compose interpolation rejects duplicate variables and bounds total expansion" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: nginx
+        \\    command: [$BIG, $BIG, $BIG, $BIG, $BIG, $BIG, $BIG, $BIG, $BIG]
+    ;
+    try std.testing.expectError(error.DuplicateInterpolationVariable, load(allocator, source, .{
+        .interpolation = .{ .variables = &.{
+            .{ .name = "BIG", .value = "a" },
+            .{ .name = "BIG", .value = "b" },
+        } },
+    }));
+
+    const big = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(big);
+    @memset(big, 'x');
+    var diagnostic: InterpolationDiagnostic = .{};
+    try std.testing.expectError(error.InterpolationTooLarge, load(allocator, source, .{
+        .interpolation = .{
+            .variables = &.{.{ .name = "BIG", .value = big }},
+            .diagnostic = &diagnostic,
+        },
+    }));
+    try std.testing.expectEqualStrings("services.web.command[8]", diagnostic.fieldPath());
 }
 
 test "explicit default resolves before implicit user and owns source data" {

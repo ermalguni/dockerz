@@ -18,6 +18,9 @@ pub const ManagedNetwork = model.ManagedNetwork;
 
 pub const load = loading.load;
 pub const LoadOptions = loading.Options;
+pub const Variable = loading.Variable;
+pub const InterpolationOptions = loading.InterpolationOptions;
+pub const InterpolationDiagnostic = loading.InterpolationDiagnostic;
 
 pub const Executor = execution.Executor;
 pub const ExecutionOptions = execution.Options;
