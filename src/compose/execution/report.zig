@@ -7,13 +7,20 @@ pub const CleanupError = struct {
     operation: Operation,
     err: anyerror,
 
-    pub const Operation = enum { stop, remove, inspect };
+    pub const Operation = enum { stop, remove, inspect, rename, start };
+};
+
+pub const ReplacementRecovery = struct {
+    container_name: []const u8,
+    backup_id: []const u8,
 };
 
 pub const Report = struct {
     arena: std.heap.ArenaAllocator,
     failure: ?anyerror = null,
     cleanup_errors: std.ArrayList(CleanupError) = .empty,
+    /// Retained originals that could not safely be restored or removed.
+    replacement_recovery: std.ArrayList(ReplacementRecovery) = .empty,
 
     created_containers: std.ArrayList(std.json.Parsed(dockerApiModel.ContainerCreateResponse)) = .empty,
     created_networks: std.ArrayList(std.json.Parsed(dockerApiModel.NetworkCreateResponse)) = .empty,

@@ -38,6 +38,7 @@ const ServiceSettings = struct {
 
 const CreateCheck = struct {
     config: WireConfig,
+    image: ?[]const u8 = null,
     label: ?*[67]u8 = null,
 };
 
@@ -59,6 +60,11 @@ const Response = struct {
 const preflight = [_]Response{
     .{ .target = "/v1.55/networks/shared", .body = "{\"Name\":\"shared\",\"Id\":\"net-1\"}" },
     .{ .target = "/v1.55/images/alpine/json", .body = "{\"Id\":\"image-1\"}" },
+};
+const pull_alpine: Response = .{
+    .target = "/v1.55/images/create?fromImage=alpine&tag=latest",
+    .method = .POST,
+    .body = "{\"status\":\"done\"}\n",
 };
 const container_inspect = "/v1.55/containers/demo-job-1/json";
 const start: Response = .{
@@ -87,6 +93,7 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             const bytes = try body.allocRemaining(allocator, .limited(buffer.len));
             defer allocator.free(bytes);
             const CreateRequest = struct {
+                Image: []const u8,
                 ExposedPorts: ?std.json.ArrayHashMap(std.json.Value) = null,
                 HostConfig: struct {
                     RestartPolicy: ?WirePolicy = null,
@@ -99,6 +106,7 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
                 .ignore_unknown_fields = true,
             });
             defer parsed.deinit();
+            if (check.image) |image| try std.testing.expectEqualStrings(image, parsed.value.Image);
             try std.testing.expectEqualDeep(check.config.restart, parsed.value.HostConfig.RestartPolicy);
             try std.testing.expectEqualDeep(check.config.mounts, parsed.value.HostConfig.Mounts);
             if (check.config.ports.len == 0) {
@@ -155,6 +163,7 @@ const Expected = struct {
     failure: ?anyerror = null,
     cleanup: []const execution.CleanupError = &.{},
     ensured: []const []const u8 = &.{},
+    recovery: []const @import("report.zig").ReplacementRecovery = &.{},
 };
 
 const Operation = enum { up, down, down_with_volumes };
@@ -190,6 +199,7 @@ fn run(
     try std.testing.expectEqual(expected.failure, report.failure);
     try std.testing.expectEqualDeep(expected.cleanup, report.cleanup_errors.items);
     try std.testing.expectEqualDeep(expected.ensured, report.ensured_volumes.items);
+    try std.testing.expectEqualDeep(expected.recovery, report.replacement_recovery.items);
     try task.await(io);
 }
 
@@ -213,6 +223,303 @@ fn runUp(
         }},
         .networks = shared_networks,
     }, .{}, responses, .{ .failure = expected_failure });
+}
+
+test "Compose replacement keeps the old container until the new start succeeds" {
+    const project: model.Project = .{
+        .name = "demo",
+        .services = &.{.{
+            .name = "job",
+            .image = "alpine",
+            .networks = &.{.{ .network_index = 0 }},
+        }},
+        .networks = shared_networks,
+    };
+    const prepare = preflight ++ [_]Response{
+        .{ .target = "/v1.55/containers/demo-job-1-dockerz-rollback/json", .status = .not_found },
+        .{
+            .target = container_inspect,
+            .body =
+            \\{"Id":"old","Image":"old-image","State":{"Running":true},"Config":{"Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"job"}}}
+            ,
+        },
+        .{ .target = "/v1.55/containers/old/stop", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/rename?name=demo-job-1-dockerz-rollback", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/create?name=demo-job-1", .method = .POST, .status = .created, .body = "{\"Id\":\"job-1\",\"Warnings\":[]}" },
+    };
+
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(prepare ++ [_]Response{
+        start,
+        .{ .target = "/v1.55/containers/old", .method = .DELETE, .status = .no_content },
+    }), .{});
+
+    var failed_start = start;
+    failed_start.status = .internal_server_error;
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(prepare ++ [_]Response{
+        failed_start,
+        .{ .target = "/v1.55/containers/job-1/stop", .method = .POST, .status = .not_modified },
+        .{ .target = "/v1.55/containers/job-1", .method = .DELETE, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/rename?name=demo-job-1", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/start", .method = .POST, .status = .no_content },
+    }), .{ .failure = error.UnexpectedHttpStatus });
+
+    const recovery: []const @import("report.zig").ReplacementRecovery = &.{
+        .{ .container_name = "demo-job-1", .backup_id = "old" },
+    };
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(preflight ++ [_]Response{
+        .{ .target = "/v1.55/containers/demo-job-1-dockerz-rollback/json", .body = "{\"Id\":\"old\"}" },
+    }), .{ .failure = error.ContainerBackupNameCollision, .recovery = recovery });
+
+    var failed_rename = prepare[5];
+    failed_rename.status = .internal_server_error;
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(prepare[0..5].* ++ [_]Response{
+        failed_rename,
+        .{
+            .target = "/v1.55/containers/old/json",
+            .body = "{\"Id\":\"old\",\"Name\":\"/demo-job-1-dockerz-rollback\",\"State\":{\"Running\":false}}",
+        },
+        .{ .target = "/v1.55/containers/old/rename?name=demo-job-1", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/start", .method = .POST, .status = .no_content },
+    }), .{ .failure = error.UnexpectedHttpStatus });
+
+    var failed_create = prepare[6];
+    failed_create.status = .internal_server_error;
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(prepare[0..6].* ++ [_]Response{
+        failed_create,
+        .{ .target = container_inspect, .body = "{\"Id\":\"unconfirmed\"}" },
+    }), .{
+        .failure = error.UnexpectedHttpStatus,
+        .cleanup = &.{.{
+            .kind = .container,
+            .id = "old",
+            .operation = .inspect,
+            .err = error.ContainerReplacementUncertain,
+        }},
+        .recovery = recovery,
+    });
+
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(prepare ++ [_]Response{
+        start,
+        .{ .target = "/v1.55/containers/old", .method = .DELETE, .status = .internal_server_error },
+    }), .{
+        .failure = error.UnexpectedHttpStatus,
+        .cleanup = &.{.{
+            .kind = .container,
+            .id = "old",
+            .operation = .remove,
+            .err = error.UnexpectedHttpStatus,
+        }},
+        .recovery = recovery,
+    });
+}
+
+test "Compose image refresh reuses the same ID and replaces only when enabled" {
+    const allocator = std.testing.allocator;
+    const label = try createContainer(.{}, .{});
+    const body = try inspectJob(allocator, &label, null);
+    defer allocator.free(body);
+
+    const project: model.Project = .{
+        .name = "demo",
+        .services = &.{.{ .name = "job", .image = "alpine", .networks = &.{.{ .network_index = 0 }} }},
+        .networks = shared_networks,
+    };
+
+    try run(.up, project, .{ .image_pull = .always }, &.{
+        preflight[0],
+        pull_alpine,
+        preflight[1],
+        .{ .target = container_inspect, .body = body },
+        start,
+    }, .{});
+
+    const updated: Response = .{ .target = preflight[1].target, .body = "{\"Id\":\"image-2\"}" };
+    try run(.up, project, .{ .image_pull = .always }, &.{
+        preflight[0],
+        pull_alpine,
+        updated,
+        .{ .target = container_inspect, .body = body },
+    }, .{ .failure = error.ConfigurationChanged });
+
+    try run(.up, project, .{ .image_pull = .always, .container_replacement = .on_config_change }, &.{
+        preflight[0],
+        pull_alpine,
+        updated,
+        .{ .target = "/v1.55/containers/demo-job-1-dockerz-rollback/json", .status = .not_found },
+        .{ .target = container_inspect, .body =
+        \\{"Id":"old","Image":"image-1","State":{"Running":true},"Config":{"Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"job"}}}
+        },
+        .{ .target = "/v1.55/containers/old/stop", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/rename?name=demo-job-1-dockerz-rollback", .method = .POST, .status = .no_content },
+        .{
+            .target = "/v1.55/containers/create?name=demo-job-1",
+            .method = .POST,
+            .status = .created,
+            .body = "{\"Id\":\"job-1\",\"Warnings\":[]}",
+            .create = .{ .config = .{}, .image = "image-2" },
+        },
+        start,
+        .{ .target = "/v1.55/containers/old", .method = .DELETE, .status = .no_content },
+    }, .{});
+}
+
+test "Compose image refresh aborts before stopping an earlier changed service" {
+    const project: model.Project = .{
+        .name = "demo",
+        .services = &.{
+            .{ .name = "job", .image = "alpine", .networks = &.{.{ .network_index = 0 }} },
+            .{ .name = "later", .image = "busybox", .networks = &.{.{ .network_index = 0 }} },
+        },
+        .networks = shared_networks,
+    };
+    const prepare = [_]Response{
+        preflight[0],
+        pull_alpine,
+        .{ .target = preflight[1].target, .body = "{\"Id\":\"image-2\"}" },
+        .{ .target = "/v1.55/containers/demo-job-1-dockerz-rollback/json", .status = .not_found },
+        .{ .target = container_inspect, .body =
+        \\{"Id":"old","Image":"image-1","State":{"Running":true},"Config":{"Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"job"}}}
+        },
+    };
+    const options: execution.Options = .{ .image_pull = .always, .container_replacement = .on_config_change };
+    const later_pull = "/v1.55/images/create?fromImage=busybox&tag=latest";
+    try run(.up, project, options, &(prepare ++ [_]Response{
+        .{ .target = later_pull, .method = .POST, .status = .internal_server_error },
+    }), .{ .failure = error.UnexpectedHttpStatus });
+    try run(.up, project, options, &(prepare ++ [_]Response{
+        .{ .target = later_pull, .method = .POST, .body = "{\"error\":\"pull failed\"}\n" },
+    }), .{ .failure = error.RegistryOperationFailed });
+    try run(.up, project, options, &(prepare ++ [_]Response{
+        .{ .target = later_pull, .method = .POST, .body = pull_alpine.body },
+        .{ .target = "/v1.55/images/busybox/json", .status = .not_found },
+    }), .{ .failure = error.NotFound });
+}
+
+test "Compose replacement restores an earlier service when a later start fails" {
+    const project: model.Project = .{
+        .name = "demo",
+        .services = &.{
+            .{ .name = "job", .image = "alpine", .networks = &.{.{ .network_index = 0 }} },
+            .{ .name = "later", .image = "alpine", .networks = &.{.{ .network_index = 0 }} },
+        },
+        .networks = shared_networks,
+    };
+
+    try run(.up, project, .{ .image_pull = .always, .container_replacement = .on_config_change }, &([_]Response{
+        preflight[0],
+        pull_alpine,
+        preflight[1],
+        .{ .target = "/v1.55/containers/demo-job-1-dockerz-rollback/json", .status = .not_found },
+        .{
+            .target = container_inspect,
+            .body =
+            \\{"Id":"old","Image":"old-image","State":{"Running":true},"Config":{"Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"job"}}}
+            ,
+        },
+        .{ .target = "/v1.55/containers/demo-later-1-dockerz-rollback/json", .status = .not_found },
+        .{ .target = "/v1.55/containers/demo-later-1/json", .status = .not_found },
+        .{ .target = "/v1.55/containers/old/stop", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/rename?name=demo-job-1-dockerz-rollback", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/create?name=demo-job-1", .method = .POST, .status = .created, .body = "{\"Id\":\"job-1\",\"Warnings\":[]}" },
+        .{ .target = "/v1.55/containers/create?name=demo-later-1", .method = .POST, .status = .created, .body = "{\"Id\":\"later-1\",\"Warnings\":[]}" },
+        start,
+        .{ .target = "/v1.55/containers/later-1/start", .method = .POST, .status = .internal_server_error },
+        .{ .target = "/v1.55/containers/later-1/stop", .method = .POST, .status = .not_modified },
+        .{ .target = "/v1.55/containers/later-1", .method = .DELETE, .status = .no_content },
+        .{ .target = "/v1.55/containers/job-1/stop", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/job-1", .method = .DELETE, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/rename?name=demo-job-1", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/start", .method = .POST, .status = .no_content },
+    }), .{ .failure = error.UnexpectedHttpStatus });
+}
+
+test "Compose replacement integration rebinds a published port and preserves named volume data" {
+    if (!@import("test_options").docker_integration) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    var name_buffer: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buffer, "dockerz-replace-{x}", .{std.mem.readInt(u64, &nonce, .little)});
+    const port = port: {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        break :port listener.socket.address.getPort();
+    };
+    var port_buffer: [5]u8 = undefined;
+    const port_text = try std.fmt.bufPrint(&port_buffer, "{d}", .{port});
+    const compose = @import("../root.zig");
+    const source =
+        \\services:
+        \\  job:
+        \\    image: "alpine:${TAG}"
+        \\    command:
+        \\      - sleep
+        \\      - "120"
+        \\    ports:
+        \\      - "127.0.0.1:${PORT}:8080"
+        \\    volumes:
+        \\      - "data:/data"
+        \\volumes:
+        \\  data:
+    ;
+
+    var first = try compose.load(allocator, source, .{
+        .name = name,
+        .interpolation = .{ .variables = &.{
+            .{ .name = "TAG", .value = "3.21" },
+            .{ .name = "PORT", .value = port_text },
+        } },
+    });
+    defer first.deinit();
+    var second = try compose.load(allocator, source, .{
+        .name = name,
+        .interpolation = .{ .variables = &.{
+            .{ .name = "TAG", .value = "3.22" },
+            .{ .name = "PORT", .value = port_text },
+        } },
+    });
+    defer second.deinit();
+
+    var client = try Client.init(allocator, io, .{});
+    defer client.deinit();
+    try client.connect();
+    const executor: Executor = .{ .client = &client };
+    errdefer {
+        var cleanup = executor.downWithVolumes(first.value, .{});
+        defer cleanup.deinit();
+        if (cleanup.failure) |err| std.log.err("Failed to clean up project {s}: {s}", .{ name, @errorName(err) });
+    }
+
+    var original = executor.up(first.value, .{});
+    defer original.deinit();
+    if (original.failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 1), original.created_containers.items.len);
+    const old_id = original.created_containers.items[0].value.Id;
+    try std.testing.expectEqual(0, try client.containers().exec(old_id, .{
+        .command = &.{ "/bin/sh", "-c", "printf persisted >/data/proof" },
+    }, .{}));
+
+    var replacement = executor.up(second.value, .{ .container_replacement = .on_config_change });
+    defer replacement.deinit();
+    if (replacement.failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 1), replacement.created_containers.items.len);
+    const new_id = replacement.created_containers.items[0].value.Id;
+    try std.testing.expect(!std.mem.eql(u8, old_id, new_id));
+    try std.testing.expectError(error.NotFound, client.containers().get(old_id));
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try std.testing.expectEqual(0, try client.containers().exec(new_id, .{
+        .command = &.{ "cat", "/data/proof" },
+    }, .{ .stdout = &output.writer }));
+    try std.testing.expectEqualStrings("persisted", output.written());
+
+    var cleanup = executor.downWithVolumes(second.value, .{});
+    defer cleanup.deinit();
+    if (cleanup.failure) |err| return err;
 }
 
 fn createResponses(check: CreateCheck) [preflight.len + 2]Response {
@@ -442,7 +749,6 @@ test "Compose volumes ensure shared storage before creating services with mounts
         .{ .target = inspect_external, .body = external_body },
     } ++ preflight ++ [_]Response{
         .{ .target = container_inspect, .status = .not_found },
-        preflight[1],
         .{ .target = "/v1.55/containers/demo-reader-1/json", .status = .not_found },
         .{
             .target = "/v1.55/volumes/create",

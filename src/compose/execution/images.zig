@@ -11,62 +11,41 @@ pub fn resolveImage(
     reference: []const u8,
     options: Options,
 ) ![]const u8 {
-    const inspected = client.images().local().get(
-        reference,
-        .{},
-    ) catch |err| blk: {
-        if (err != error.NotFound) return err;
-
-        // An omitted tag means all tags to Engine.
-        // For an untagged Compose reference, request latest.
-        var repository = reference;
-        var tag: ?[]const u8 = null;
-
-        if (std.mem.findScalarLast(u8, reference, '@')) |at| {
-            repository = reference[0..at];
-            tag = reference[at + 1 ..];
-        } else {
-            const slash = std.mem.findScalarLast(
-                u8,
-                reference,
-                '/',
-            );
-            const colon = std.mem.findScalarLast(
-                u8,
-                reference,
-                ':',
-            );
-
-            if (colon != null and
-                (slash == null or colon.? > slash.?))
-            {
-                repository = reference[0..colon.?];
-                tag = reference[colon.? + 1 ..];
-            } else {
-                tag = "latest";
-            }
+    const local = client.images().local();
+    if (options.image_pull == .missing) {
+        if (local.get(reference, .{})) |inspected| {
+            defer inspected.deinit();
+            return a.dupe(u8, inspected.value.Id orelse return error.InvalidDaemonResponse);
+        } else |err| {
+            if (err != error.NotFound) return err;
         }
+    }
 
-        try client.images().registry().pull(
-            repository,
-            .{
-                .tag = tag,
-                .auth = options.auth,
-            },
-            QuietProgress{},
-        );
-
-        break :blk try client.images().local().get(
-            reference,
-            .{},
-        );
-    };
+    try pullImage(client, reference, options.auth);
+    const inspected = try local.get(reference, .{});
     defer inspected.deinit();
+    return a.dupe(u8, inspected.value.Id orelse return error.InvalidDaemonResponse);
+}
 
-    return a.dupe(
-        u8,
-        inspected.value.Id orelse return error.InvalidDaemonResponse,
-    );
+fn pullImage(client: *Client, reference: []const u8, auth: registry.Auth) !void {
+    // An omitted tag means all tags to Engine. Untagged references use latest.
+    var repository = reference;
+    var tag: []const u8 = "latest";
+    if (std.mem.findScalarLast(u8, reference, '@')) |at| {
+        repository = reference[0..at];
+        tag = reference[at + 1 ..];
+    } else if (std.mem.findScalarLast(u8, reference, ':')) |colon| {
+        const slash = std.mem.findScalarLast(u8, reference, '/');
+        if (slash == null or colon > slash.?) {
+            repository = reference[0..colon];
+            tag = reference[colon + 1 ..];
+        }
+    }
+
+    try client.images().registry().pull(repository, .{
+        .tag = tag,
+        .auth = auth,
+    }, QuietProgress{});
 }
 
 const QuietProgress = struct {

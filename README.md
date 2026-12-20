@@ -64,19 +64,75 @@ Loading only constructs and validates the project; it does not create Docker res
 
 ### YAML parser limitations
 
-The pinned YAML dependency currently rejects some valid nested flow mappings, including `services: {web: {image: nginx}}`. Use block mappings for Compose declarations.### Environment handling
+The pinned YAML dependency currently rejects some valid nested flow mappings, including `services: {web: {image: nginx}}`. Use block mappings for Compose declarations.
 
-The initial loader assumes that the caller supplies Compose content with environment-variable interpolation already completed.
+### Replacing owned containers
 
-It will not automatically:
+Set `ExecutionOptions.container_replacement` to `.on_config_change` to replace an owned container whose desired configuration changes. The default, `.reject`, continues to report `ConfigurationChanged`. Serialize `up()` and `down()` per project, including across deployer processes.
 
-- Discover or load `.env` files.
-- Read the host process environment.
-- Expand `$VARIABLE` or `${VARIABLE}` expressions.
+Replacement can interrupt service. Docker accepting the new start does not prove application readiness. Named volumes are preserved, but container writable layers are discarded after successful replacement, and rollback does not undo writes to shared storage.
 
-Explicit service `environment` entries are separate from Compose-file interpolation. Empty strings and entries without values must remain distinct; entries without values do not cause the loader to consult the host environment.
+If `Report.replacement_recovery` is non-empty, inspect the canonical container name and the reported backup ID before retrying. An opt-in `up()` refuses to proceed while a reserved backup name is occupied. A backup deletion failure after successful starts leaves the new containers running; do not treat it as permission to tear them down.
 
-Automatic `.env` discovery and Compose-compatible environment resolution are planned for a later implementation.
+To check port rebinding and named-volume retention on a local Docker daemon, run
+`zig build test -Ddocker-integration=true -Dtest-filter='Compose replacement integration'`.
+The test uses Alpine 3.21 and 3.22 and creates and removes an isolated test project.
+
+### Refreshing a mutable image tag
+
+By default, `up()` uses a cached image and pulls only when it is missing. To check for updates to a tag such as `myapp:stable` each time you deploy:
+
+```zig
+var report = executor.up(project, .{
+    .image_pull = .always,
+    .container_replacement = .on_config_change,
+});
+defer report.deinit();
+```
+
+Each distinct image reference is pulled once during preflight. If Docker resolves the tag to the same image ID and the service configuration is unchanged, the container is reused. A changed image ID requires the replacement opt-in shown above; a pull or image inspection failure aborts before any container is stopped. The application still decides when to call `up()`.
+
+### Environment handling
+
+Interpolation is opt-in. Pass values from your application to resolve YAML values such as `image: "nginx:${TAG}"` before validation:
+
+```zig
+var loaded = try compose.load(allocator, source, .{
+    .name = "demo",
+    .interpolation = .{
+        .variables = &.{.{ .name = "TAG", .value = "stable" }},
+    },
+});
+defer loaded.deinit();
+```
+
+Omitting `.interpolation` leaves dollar expressions unchanged. Passing `.interpolation = .{}` enables defaults and escaping with no supplied variables. Unlike Docker Compose, an unresolved `$VAR` or `${VAR}` returns `error.MissingVariable` instead of warning and substituting an empty string. Use `${VAR:-default}` to fall back for both missing and empty values, or `${VAR-default}` to fall back only when missing. Use `$$` for a literal dollar with interpolation enabled.
+
+With an optional `.interpolation.diagnostic`, callers can read `text()` and `fieldPath()` after an expansion error without exposing resolved values.
+
+The loader does not read process variables, discover `.env` files, or support service `env_file:`. Pass a value into a container explicitly with `TAG: "${TAG}"` under `environment`; bare environment entries do not inherit interpolation variables.
+
+#### Parsing supplied `.env` contents
+
+If your application already has the file contents, parse them separately and pass the result to the loader:
+
+```zig
+var diagnostic: compose.DotEnvDiagnostic = .{};
+var parsed = try compose.parseDotEnv(allocator, dotenv_bytes, .{
+    .diagnostic = &diagnostic,
+});
+defer parsed.deinit();
+
+var loaded = try compose.load(allocator, source, .{
+    .name = "demo",
+    .interpolation = .{ .variables = parsed.variables },
+});
+defer loaded.deinit();
+```
+
+The parser accepts `KEY=value` assignments, empty values, single- or double-quoted values on one line, and LF or CRLF line endings. `#` begins a comment at the start of a line or after whitespace outside quotes. Dollar signs and backslashes are literal; this is not the Docker Compose CLI’s `.env` format. Duplicate names and malformed assignments return an error; if supplied, `diagnostic.line` gives the one-based line number without exposing the value.
+
+The application decides where to get the bytes and how to merge file values with other settings. The parsed result owns its variables, and the loaded project owns its resolved configuration.
 
 ### Engine errors, restart deadlines, and TLS
 

@@ -25,8 +25,26 @@ const stringField = ownership.stringField;
 
 const ServicePlan = struct {
     name: []const u8,
-    id: ?[]const u8,
+    action: union(enum) {
+        create,
+        reuse: []const u8,
+        replace: Replacement,
+    },
     request: containers.ContainerCreateRequest,
+};
+
+const Replacement = struct {
+    id: []const u8,
+    backup_name: []const u8,
+    was_running: bool,
+    stopped: bool = false,
+    renamed: bool = false,
+    uncertain: enum { none, stop_or_rename, create } = .none,
+};
+
+const PendingReplacement = struct {
+    name: []const u8,
+    backup: Replacement,
 };
 
 pub fn up(
@@ -40,27 +58,6 @@ pub fn up(
 
     apply(client, project, options, &report) catch |err| {
         report.failure = err;
-
-        var index = report.created_containers.items.len;
-        while (index > 0) {
-            index -= 1;
-            cleanup.removeContainer(
-                client,
-                report.created_containers.items[index].value.Id,
-                options,
-                &report,
-            );
-        }
-
-        index = report.created_networks.items.len;
-        while (index > 0) {
-            index -= 1;
-            cleanup.removeNetwork(
-                client,
-                report.created_networks.items[index].value.Id,
-                &report,
-            );
-        }
     };
 
     return report;
@@ -82,8 +79,11 @@ fn apply(
 
     const a = report.arena.allocator();
 
-    try report.cleanup_errors.ensureTotalCapacity(a, project.services.len + project.networks.len);
+    try report.cleanup_errors.ensureTotalCapacity(a, 2 * project.services.len + project.networks.len);
     try report.created_containers.ensureTotalCapacity(a, project.services.len);
+    if (options.container_replacement == .on_config_change) {
+        try report.replacement_recovery.ensureTotalCapacity(a, project.services.len);
+    }
     try report.created_networks.ensureTotalCapacity(a, project.networks.len);
 
     const networks = try a.alloc(NetworkPlan, project.networks.len);
@@ -151,13 +151,15 @@ fn apply(
 
     // Check every existing service before creating project resources
     // or starting containers. Image pulls may populate Docker's cache.
+    var replacement_count: usize = 0;
+    var resolved_images: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer resolved_images.deinit(client.allocator);
     for (project.services, services) |service, *plan| {
-        const image = try resolveImage(
-            client,
-            a,
-            service.image,
-            options,
-        );
+        const entry = try resolved_images.getOrPut(client.allocator, service.image);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try resolveImage(client, a, service.image, options);
+        }
+        const image = entry.value_ptr.*;
         const env = try environment(a, service.environment);
         const attachments = try canonicalAttachments(
             a,
@@ -221,7 +223,7 @@ fn apply(
                 .{ project.name, service.name },
             ),
 
-            .id = null,
+            .action = .create,
             .request = .{
                 .config = .{
                     .Image = image,
@@ -244,6 +246,19 @@ fn apply(
             },
         };
 
+        const backup_name = if (options.container_replacement == .on_config_change) blk: {
+            const name = try a.print("{s}-dockerz-rollback", .{plan.name});
+            if (client.containers().get(name)) |backup| {
+                defer backup.deinit();
+                const id = try a.dupe(u8, backup.value.Id orelse return error.InvalidDaemonResponse);
+                recordRecovery(report, plan.name, id);
+                return error.ContainerBackupNameCollision;
+            } else |err| {
+                if (err != error.NotFound) return err;
+            }
+            break :blk name;
+        } else null;
+
         const inspected = client.containers().get(
             plan.name,
         ) catch |err| {
@@ -265,16 +280,44 @@ fn apply(
         if (!labelIs(config.Labels, hash_label, hash) or
             !eq(value.Image, image))
         {
-            return error.ConfigurationChanged;
+            if (options.container_replacement == .reject) return error.ConfigurationChanged;
+            const state = value.State orelse return error.InvalidDaemonResponse;
+            if (state.Paused == true or state.Restarting == true) return error.ContainerNotReadyForReplacement;
+            plan.action = .{ .replace = .{
+                .id = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse),
+                .backup_name = backup_name.?,
+                .was_running = state.Running orelse return error.InvalidDaemonResponse,
+            } };
+            replacement_count += 1;
+            continue;
         }
 
         try configuration.checkRestartPolicy(value.HostConfig, restart);
         try checkAttachments(value, service, project, networks);
 
-        plan.id = try a.dupe(
-            u8,
-            value.Id orelse return error.InvalidDaemonResponse,
-        );
+        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };
+    }
+
+    const pending = try a.alloc(PendingReplacement, replacement_count);
+    var pending_count: usize = 0;
+    errdefer {
+        var index = report.created_containers.items.len;
+        while (index > 0) {
+            index -= 1;
+            cleanup.removeContainer(client, report.created_containers.items[index].value.Id, options, report);
+        }
+
+        index = pending_count;
+        while (index > 0) {
+            index -= 1;
+            restore(client, pending[index], report);
+        }
+
+        index = if (report.replacement_recovery.items.len == 0) report.created_networks.items.len else 0;
+        while (index > 0) {
+            index -= 1;
+            cleanup.removeNetwork(client, report.created_networks.items[index].value.Id, report);
+        }
     }
 
     // Leave named volume data intact if bring-up fails after this point.
@@ -296,18 +339,117 @@ fn apply(
     }
 
     for (services) |*plan| {
-        if (plan.id == null) {
+        var replacement: ?*PendingReplacement = null;
+        if (plan.action == .replace) {
+            const entry = &pending[pending_count];
+            entry.* = .{ .name = plan.name, .backup = plan.action.replace };
+            pending_count += 1;
+            replacement = entry;
+
+            entry.backup.uncertain = .stop_or_rename;
+            if (entry.backup.was_running) {
+                try client.containers().stop(entry.backup.id, options.stop);
+                entry.backup.stopped = true;
+            }
+            try client.containers().rename(entry.backup.id, entry.backup.backup_name);
+            entry.backup.renamed = true;
+            entry.backup.uncertain = .create;
+        }
+
+        if (plan.action != .reuse) {
             const created = try client.containers().create(
                 plan.request,
                 .{ .name = plan.name },
             );
 
             report.created_containers.appendAssumeCapacity(created);
-            plan.id = created.value.Id;
+            if (replacement) |entry| entry.backup.uncertain = .none;
+            plan.action = .{ .reuse = created.value.Id };
         }
     }
 
     for (services) |plan| {
-        try client.containers().start(plan.id.?, .{});
+        try client.containers().start(plan.action.reuse, .{});
     }
+
+    // Starts succeeded. Backup deletion failures must not unwind the new deployment.
+    for (pending[0..pending_count]) |entry| {
+        client.containers().remove(entry.backup.id, .{}) catch |err| {
+            if (err != error.NotFound) {
+                recordRecovery(report, entry.name, entry.backup.id);
+                report.record(.{
+                    .kind = .container,
+                    .id = entry.backup.id,
+                    .operation = .remove,
+                    .err = err,
+                });
+            }
+        };
+    }
+}
+
+fn recordRecovery(report: *Report, name: []const u8, id: []const u8) void {
+    report.replacement_recovery.appendAssumeCapacity(.{ .container_name = name, .backup_id = id });
+}
+
+fn restore(client: *Client, entry: PendingReplacement, report: *Report) void {
+    if (restoreOriginal(client, entry)) |failure| {
+        recordRecovery(report, entry.name, entry.backup.id);
+        report.record(.{
+            .kind = .container,
+            .id = entry.backup.id,
+            .operation = failure.operation,
+            .err = failure.err,
+        });
+    }
+}
+
+const RestoreFailure = struct {
+    operation: ReportOperation,
+    err: anyerror,
+
+    const ReportOperation = @import("report.zig").CleanupError.Operation;
+};
+
+fn restoreOriginal(client: *Client, entry: PendingReplacement) ?RestoreFailure {
+    var renamed = entry.backup.renamed;
+    var stopped = entry.backup.stopped;
+    switch (entry.backup.uncertain) {
+        .none => {},
+        .stop_or_rename => {
+            const original = client.containers().get(entry.backup.id) catch |err|
+                return .{ .operation = .inspect, .err = err };
+            defer original.deinit();
+            const name = original.value.Name orelse
+                return .{ .operation = .inspect, .err = error.InvalidDaemonResponse };
+            const running = if (original.value.State) |state| state.Running else null;
+            stopped = entry.backup.was_running and !(running orelse
+                return .{ .operation = .inspect, .err = error.InvalidDaemonResponse });
+            const normalized = if (std.mem.startsWith(u8, name, "/")) name[1..] else name;
+            renamed = std.mem.eql(u8, normalized, entry.backup.backup_name);
+            if (!renamed and !std.mem.eql(u8, normalized, entry.name))
+                return .{ .operation = .inspect, .err = error.ContainerNameCollision };
+        },
+        .create => {
+            if (client.containers().get(entry.name)) |existing| {
+                existing.deinit();
+                return .{ .operation = .inspect, .err = error.ContainerReplacementUncertain };
+            } else |err| {
+                if (err != error.NotFound) return .{ .operation = .inspect, .err = err };
+            }
+        },
+    }
+
+    if (renamed) {
+        client.containers().rename(entry.backup.id, entry.name) catch |err| {
+            return .{ .operation = .rename, .err = err };
+        };
+    }
+
+    if (stopped) {
+        client.containers().start(entry.backup.id, .{}) catch |err| {
+            return .{ .operation = .start, .err = err };
+        };
+    }
+    return null;
 }

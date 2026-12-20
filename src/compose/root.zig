@@ -30,8 +30,10 @@ pub const DotEnvOptions = dot_env.DotEnvOptions;
 
 pub const Executor = execution.Executor;
 pub const ExecutionOptions = execution.Options;
+pub const ImagePullPolicy = @import("execution/options.zig").ImagePullPolicy;
 pub const Report = execution.Report;
 pub const CleanupError = execution.CleanupError;
+pub const ReplacementRecovery = @import("execution/report.zig").ReplacementRecovery;
 
 test "Compose dotenv values reach the project without a second expansion pass" {
     const allocator = std.testing.allocator;
