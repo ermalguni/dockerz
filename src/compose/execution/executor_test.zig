@@ -187,7 +187,9 @@ fn run(
     defer client.deinit();
     client.negotiated_version = .{ .major = 1, .minor = 55 };
 
-    var task = try io.concurrent(serve, .{ io, &listener, responses });
+    const script = if (operation == .up) try withEmptyDiscovery(responses) else null;
+    defer if (script) |entries| std.testing.allocator.free(entries);
+    var task = try io.concurrent(serve, .{ io, &listener, script orelse responses });
     defer _ = task.cancel(io) catch {};
     const executor: Executor = .{ .client = &client };
     var report = switch (operation) {
@@ -202,6 +204,121 @@ fn run(
     try std.testing.expectEqualDeep(expected.ensured, report.ensured_volumes.items);
     try std.testing.expectEqualDeep(expected.recovery, report.replacement_recovery.items);
     try task.await(io);
+}
+
+const discovery_target = "/v1.55/containers/json?all=true&" ++ filters;
+const empty_discovery: Response = .{ .target = discovery_target, .body = "[]" };
+
+// Existing bring-up fixtures describe new services unless they supply an inventory.
+fn withEmptyDiscovery(responses: []const Response) !?[]Response {
+    var missing = false;
+    for (responses, 0..) |response, index| {
+        if (std.mem.startsWith(u8, response.target, "/v1.55/containers/json?")) return null;
+        if (response.status == .not_found and
+            std.mem.startsWith(u8, response.target, "/v1.55/containers/") and
+            std.mem.endsWith(u8, response.target, "/json") and
+            !std.mem.endsWith(u8, response.target, "-dockerz-rollback/json"))
+        {
+            missing = true;
+        }
+        if (missing and response.method == .POST and
+            !std.mem.startsWith(u8, response.target, "/v1.55/images/"))
+        {
+            return try std.mem.concat(
+                std.testing.allocator,
+                Response,
+                &.{ responses[0..index], &.{empty_discovery}, responses[index..] },
+            );
+        }
+    }
+    return null;
+}
+
+test "Compose container name is created exactly and never duplicates an owned service" {
+    const names = [_]?[]const u8{ "custom-job", "new-job", null };
+    const targets = [_][]const u8{
+        "/v1.55/containers/custom-job/json",
+        "/v1.55/containers/new-job/json",
+        container_inspect,
+    };
+    for (names, targets, 0..) |name, target, index| {
+        const project: model.Project = .{
+            .name = "demo",
+            .services = &.{.{
+                .name = "job",
+                .image = "alpine",
+                .container_name = name,
+                .networks = &.{.{ .network_index = 0 }},
+            }},
+            .networks = shared_networks,
+        };
+        const missing: Response = .{ .target = target, .status = .not_found };
+        if (index == 0) {
+            var label: [67]u8 = undefined;
+            try run(.up, project, .{}, &(preflight ++ [_]Response{
+                missing,
+                empty_discovery,
+                .{
+                    .target = "/v1.55/containers/create?name=custom-job",
+                    .method = .POST,
+                    .status = .created,
+                    .body = "{\"Id\":\"job-1\",\"Warnings\":[]}",
+                    .create = .{ .config = .{}, .label = &label },
+                },
+                start,
+            }), .{});
+            const allocator = std.testing.allocator;
+            const inspect = try inspectJob(allocator, &label, null);
+            defer allocator.free(inspect);
+            const named_inspect = try std.mem.concat(
+                allocator,
+                u8,
+                &.{ "{\"Name\":\"/custom-job\",", inspect[1..] },
+            );
+            defer allocator.free(named_inspect);
+            try run(.up, project, .{}, &(preflight ++ [_]Response{
+                .{ .target = target, .body = named_inspect },
+                start,
+            }), .{});
+            try run(.down_project, project, .{}, &(down_preflight ++ container_cleanup), .{});
+            try run(.up, project, .{}, &(preflight ++ [_]Response{
+                .{ .target = target, .body = "{\"Name\":\"/custom-job\",\"Config\":{}}" },
+            }), .{ .failure = error.ContainerNameCollision });
+        }
+        try run(.up, project, .{}, &(preflight ++ [_]Response{
+            missing,
+            .{ .target = discovery_target, .body = comptime "[" ++ discoveredContainer("old", "job", "demo") ++ "]" },
+        }), .{ .failure = error.ContainerNameChanged });
+    }
+}
+
+test "Compose container name is restored when replacement fails to start" {
+    const project: model.Project = .{
+        .name = "demo",
+        .services = &.{.{
+            .name = "job",
+            .image = "alpine",
+            .container_name = "custom-job",
+            .networks = &.{.{ .network_index = 0 }},
+        }},
+        .networks = shared_networks,
+    };
+    var failed_start = start;
+    failed_start.status = .internal_server_error;
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &(preflight ++ [_]Response{
+        .{ .target = "/v1.55/containers/custom-job-dockerz-rollback/json", .status = .not_found },
+        .{
+            .target = "/v1.55/containers/custom-job/json",
+            .body = "{\"Name\":\"/custom-job\",\"Id\":\"old\",\"State\":{\"Running\":true},\"Config\":{\"Labels\":{\"io.dockerz.managed\":\"true\",\"com.docker.compose.project\":\"demo\",\"com.docker.compose.service\":\"job\"}}}",
+        },
+        .{ .target = "/v1.55/containers/old/stop", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/rename?name=custom-job-dockerz-rollback", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/create?name=custom-job", .method = .POST, .status = .created, .body = "{\"Id\":\"job-1\",\"Warnings\":[]}" },
+        failed_start,
+    } ++ container_cleanup ++ [_]Response{
+        .{ .target = "/v1.55/containers/old/rename?name=custom-job", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old/start", .method = .POST, .status = .no_content },
+    }), .{ .failure = error.UnexpectedHttpStatus });
 }
 
 const shared_networks: []const model.Network = &.{

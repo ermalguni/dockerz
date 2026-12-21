@@ -9,7 +9,7 @@ The Compose loader accepts a single YAML document from memory and returns an are
 Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
-- Service: `image`, `command`, `environment`, `networks`, `restart`, `ports`, `volumes`, `depends_on`.
+- Service: `image`, `container_name`, `command`, `environment`, `networks`, `restart`, `ports`, `volumes`, `depends_on`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
@@ -59,6 +59,18 @@ an atomic inspect-and-delete operation.
 Project-name precedence is an explicit caller override, the document's `name`, then a caller-provided fallback. Directory-name discovery is not performed.
 
 Unsupported behavior-bearing fields are rejected. Extension fields prefixed with `x-` are ignored when checking configuration fields. The obsolete top-level `version` field is accepted but has no effect.
+
+### Container names in Compose
+
+Set `container_name: my-web` on a service to use that exact Docker name.
+Without it, the name is `<project>-<service>-1`. `depends_on` and the default
+network alias still use the YAML service key. Names must be unique on the
+daemon; Compose rejects duplicate effective names within the project.
+
+If adding, changing, or removing `container_name` would rename an existing
+owned container, `up()` reports `ContainerNameChanged`, even with replacement
+enabled. To apply the new name, run `downProject()` and then `up()`. This
+interrupts the project but preserves its named volumes.
 
 ### Service dependencies
 
@@ -221,6 +233,13 @@ The library exposes two feature namespaces:
 
 - `dockerz.engine`: Docker client, configuration, API models, version information, and resource-specific APIs.
 - `dockerz.compose`: project loading, project models, execution options, the executor, and execution reports.
+
+### Container names in the Engine API
+
+Pass `.{ .name = "my-web" }` as the second argument to
+`client.containers().create(request, options)`. Pass `.{}` to let Docker
+generate a name. The name is a query parameter, separate from the JSON request.
+Docker reports an occupied name as `error.Conflict`.
 
 ### Container logs
 

@@ -154,6 +154,28 @@ pub fn load(
     };
 }
 
+test "Compose container name validates resolved scalars and effective uniqueness" {
+    const allocator = std.testing.allocator;
+    const prefix = "name: demo\nservices:\n  web:\n    image: nginx\n    container_name: ";
+    const other = "\n  db:\n    image: redis\n";
+    var loaded = try load(allocator, prefix ++ "${NAME}" ++ other, .{
+        .interpolation = .{ .variables = &.{.{ .name = "NAME", .value = "My_web.2" }} },
+    });
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("My_web.2", loaded.value.services[0].container_name.?);
+    try std.testing.expectEqual(null, loaded.value.services[1].container_name);
+
+    inline for (.{ "''", "null", "-bad", "x", "bad/name", "\n      - one", "\n      bad: name" }) |bad| {
+        try std.testing.expectError(error.InvalidContainerName, load(allocator, prefix ++ bad ++ "\n", .{}));
+    }
+    try std.testing.expectError(error.DuplicateContainerNames, load(allocator, prefix ++ "demo-db-1" ++ other, .{}));
+    try std.testing.expectError(error.DuplicateContainerNames, load(
+        allocator,
+        prefix ++ "shared-name" ++ other ++ "    container_name: shared-name\n",
+        .{},
+    ));
+}
+
 test "Compose interpolation resolves values without rewriting YAML keys or extensions" {
     const source =
         \\name: demo

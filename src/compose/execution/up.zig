@@ -218,11 +218,15 @@ fn apply(
         const exposed_ports = try configuration.configurePorts(a, ports, &host);
         if (mounts) |configured| try host.object.put(a, "Mounts", configured);
 
+        const effective_name = try composeModel.effectiveContainerName(a, project.name, service);
+        // Replacement recovery can outlive a caller-owned project.
+        const plan_name = if (service.container_name != null and options.container_replacement == .on_config_change)
+            try a.dupe(u8, effective_name)
+        else
+            effective_name;
+
         plan.* = .{
-            .name = try a.print(
-                "{s}-{s}-1",
-                .{ project.name, service.name },
-            ),
+            .name = plan_name,
 
             .action = .create,
             .request = .{
@@ -269,6 +273,11 @@ fn apply(
         defer inspected.deinit();
 
         const value = inspected.value;
+        if (service.container_name != null) {
+            const actual_name = value.Name orelse return error.InvalidDaemonResponse;
+            const normalized = if (std.mem.startsWith(u8, actual_name, "/")) actual_name[1..] else actual_name;
+            if (!eq(normalized, plan.name)) return error.ContainerNameCollision;
+        }
         const config = value.Config orelse
             return error.ContainerNameCollision;
 
@@ -297,6 +306,25 @@ fn apply(
         try checkAttachments(value, service, project, networks);
 
         plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };
+    }
+
+    // A name miss can mean the service was renamed, not that it is new.
+    for (services) |plan| {
+        if (plan.action == .create) {
+            const existing = try client.containers().list(.{
+                .all = true,
+                .filters = try ownership.projectFilters(a, labels, project.name),
+            });
+            defer existing.deinit();
+            for (existing.value) |container| {
+                if (!isOwned(labels, container.Labels, project.name, service_label)) continue;
+                for (project.services, services) |service, candidate| {
+                    if (candidate.action == .create and labelIs(container.Labels, service_label, service.name))
+                        return error.ContainerNameChanged;
+                }
+            }
+            break;
+        }
     }
 
     const pending = try a.alloc(PendingReplacement, replacement_count);

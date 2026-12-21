@@ -85,6 +85,7 @@ pub fn parseService(
         map,
         &.{
             "image",
+            "container_name",
             "command",
             "network",
             "environment",
@@ -101,6 +102,10 @@ pub fn parseService(
         .image = try allocator.dupe(u8, try scalar(
             map.get("image") orelse return error.MissingImage,
         )),
+        .container_name = if (map.get("container_name")) |v|
+            try allocator.dupe(u8, v.asScalar() orelse return error.InvalidContainerName)
+        else
+            null,
         .command = if (map.get("command")) |v|
             try parseCommand(allocator, v)
         else

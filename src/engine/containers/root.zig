@@ -680,6 +680,43 @@ const RuntimeTestResponse = struct {
     close_delimited: bool = false,
 };
 
+test "Engine container name is a query option and conflicts propagate" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{ .target = "/v1.55/containers/create?name=my-web", .method = .POST, .status = .created, .request_json = "{\"Image\":\"nginx\"}", .chunks = &.{"{\"Id\":\"named\",\"Warnings\":[]}"} },
+        .{ .target = "/v1.55/containers/create", .method = .POST, .status = .created, .request_json = "{\"Image\":\"nginx\"}", .chunks = &.{"{\"Id\":\"generated\",\"Warnings\":[]}"} },
+        .{ .target = "/v1.55/containers/create?name=my-web", .method = .POST, .status = .conflict, .chunks = &.{"{\"message\":\"name in use\"}"} },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+    const request: ContainerCreateRequest = .{
+        .config = .{ .Image = "nginx" },
+        .host_config = null,
+        .networking_config = null,
+    };
+    const named = try client.containers().create(request, .{ .name = "my-web" });
+    defer named.deinit();
+    const generated = try client.containers().create(request, .{});
+    defer generated.deinit();
+    try std.testing.expectEqualStrings("named", named.value.Id);
+    try std.testing.expectEqualStrings("generated", generated.value.Id);
+    try std.testing.expectError(error.Conflict, client.containers().create(
+        request,
+        .{ .name = "my-web" },
+    ));
+    try task.await(io);
+}
+
 fn serveRuntimeTest(
     io: std.Io,
     listener: *std.Io.net.Server,

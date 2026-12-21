@@ -74,6 +74,7 @@ pub const Mount = struct {
 pub const Service = struct {
     name: []const u8,
     image: []const u8,
+    container_name: ?[]const u8 = null,
     command: ?[]const []const u8 = null,
     environment: []EnvironmentEntry = &.{},
     networks: []const NetworkAttachment,
@@ -157,8 +158,20 @@ pub const Project = struct {
         for (self.services, 0..) |service, index| {
             if (!isValidName(service.name)) return error.InvalidServiceName;
 
+            if (service.container_name) |name| {
+                if (name.len < 2 or !std.ascii.isAlphanumeric(name[0]) or !isValidName(name))
+                    return error.InvalidContainerName;
+            }
+
             for (self.services[0..index]) |previous_service| {
                 if (std.mem.eql(u8, previous_service.name, service.name)) return error.DuplicateServices;
+                if (service.container_name) |name| {
+                    if (matchesContainerName(self.name, previous_service, name))
+                        return error.DuplicateContainerNames;
+                } else if (previous_service.container_name) |name| {
+                    if (matchesContainerName(self.name, service, name))
+                        return error.DuplicateContainerNames;
+                }
             }
 
             if (service.image.len == 0 or
@@ -227,6 +240,32 @@ pub const Project = struct {
         }
     }
 };
+
+const container_name_separator = "-";
+const container_name_suffix = "-1";
+
+pub fn effectiveContainerName(
+    allocator: std.mem.Allocator,
+    project: []const u8,
+    service: Service,
+) ![]const u8 {
+    return service.container_name orelse try std.mem.concat(
+        allocator,
+        u8,
+        &.{ project, container_name_separator, service.name, container_name_suffix },
+    );
+}
+
+fn matchesContainerName(project: []const u8, service: Service, name: []const u8) bool {
+    if (service.container_name) |explicit| return std.mem.eql(u8, name, explicit);
+
+    var remaining = name;
+    for ([_][]const u8{ project, container_name_separator, service.name, container_name_suffix }) |part| {
+        if (!std.mem.startsWith(u8, remaining, part)) return false;
+        remaining = remaining[part.len..];
+    }
+    return remaining.len == 0;
+}
 
 fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usize {
     var edge_count: usize = 0;

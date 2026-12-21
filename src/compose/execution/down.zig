@@ -86,25 +86,7 @@ fn destroy(
     const a = report.arena.allocator();
     const labels = options.labels;
 
-    const project_filter = try a.print(
-        "{s}={s}",
-        .{ labels.project, project_name },
-    );
-    const managed_filter = try a.print(
-        "{s}=true",
-        .{labels.managed},
-    );
-
-    const filters = try std.json.Stringify.valueAlloc(
-        a,
-        .{
-            .label = [_][]const u8{
-                managed_filter,
-                project_filter,
-            },
-        },
-        .{},
-    );
+    const filters = try ownership.projectFilters(a, labels, project_name);
 
     const container_list = try client.containers().list(.{
         .all = true,

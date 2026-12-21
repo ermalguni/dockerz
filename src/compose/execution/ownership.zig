@@ -55,6 +55,15 @@ pub fn isOwned(
         (stringField(value.?, kind) orelse return false).len != 0;
 }
 
+pub fn projectFilters(a: Allocator, labels: Labels, project: []const u8) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, .{
+        .label = [_][]const u8{
+            try a.print("{s}=true", .{labels.managed}),
+            try a.print("{s}={s}", .{ labels.project, project }),
+        },
+    }, .{});
+}
+
 pub fn setLabels(
     labels: Labels,
     a: Allocator,
