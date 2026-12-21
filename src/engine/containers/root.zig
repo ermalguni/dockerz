@@ -66,6 +66,52 @@ pub const ExecOptions = struct {
     timeout: std.Io.Timeout = .none,
 };
 
+/// Owns the upgraded connection and exec ID. Do not copy. The client must outlive it.
+/// One task may read and one may write; stop both before calling deinit.
+pub const ExecSession = struct {
+    client: *Client,
+    id: std.json.Parsed(models.IDResponse),
+    response: @import("dusty").ClientResponse,
+    timeout: std.Io.Timeout,
+
+    pub fn reader(self: *ExecSession) *std.Io.Reader {
+        return self.response.transport.reader;
+    }
+
+    /// Flush after writing interactive input.
+    pub fn writer(self: *ExecSession) *std.Io.Writer {
+        return self.response.transport.writer;
+    }
+
+    pub fn resize(self: *const ExecSession, size: struct { rows: u32, columns: u32 }) !void {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        const id: std.Uri.Component = .{ .raw = self.id.value.Id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.ExecResize,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{ .rows = @as(?u64, size.rows), .columns = @as(?u64, size.columns) },
+        );
+        var response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .timeout = self.timeout,
+        });
+        response.deinit();
+    }
+
+    pub fn exitCode(self: *const ExecSession) !i64 {
+        return self.client.containers().execExitCode(self.id.value.Id, self.timeout);
+    }
+
+    pub fn deinit(self: *ExecSession) void {
+        self.response.deinit();
+        self.id.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const WaitCondition = enum {
     not_running,
     next_exit,
@@ -381,6 +427,43 @@ pub const Containers = struct {
         try docker_stream.copy(&response, format, output, options.follow);
     }
 
+    /// Starts a command with attached stdin and a TTY. Read output until EOF
+    /// before requesting the exit code.
+    pub fn execInteractive(
+        self: Containers,
+        name_or_id: []const u8,
+        options: ExecOptions,
+    ) !ExecSession {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        const created = try self.execCreate(&target, name_or_id, options, true);
+        errdefer created.deinit();
+
+        const id: std.Uri.Component = .{ .raw = created.value.Id };
+        target.clearRetainingCapacity();
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.ExecStart,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{},
+        );
+        const response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .expected_status = .switching_protocols,
+            .content_type = "application/json",
+            .payload = "{\"Detach\":false,\"Tty\":true}",
+            .upgrade_tcp = true,
+            .timeout = options.timeout,
+        });
+        return .{
+            .client = self.client,
+            .id = created,
+            .response = response,
+            .timeout = options.timeout,
+        };
+    }
+
     /// Runs a command without stdin or a TTY, flushing output as it arrives.
     /// Omit either writer to discard that channel. Nonzero exit codes are returned as values.
     pub fn exec(
@@ -393,36 +476,7 @@ pub const Containers = struct {
         var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
 
-        const container_id: std.Uri.Component = .{ .raw = name_or_id };
-        try writeEndpointTarget(
-            &target.writer,
-            Endpoints.ExecCreate,
-            .{std.fmt.alt(container_id, .formatEscaped)},
-            .{},
-        );
-        const created = create: {
-            const payload = try std.json.Stringify.valueAlloc(allocator, .{
-                .Cmd = options.command,
-                .Env = options.environment,
-                .User = options.user,
-                .WorkingDir = options.working_dir,
-                .AttachStdin = false,
-                // With no attached streams, Docker can close the response before the command exits.
-                .AttachStdout = true,
-                .AttachStderr = true,
-                .Tty = false,
-            }, .{ .emit_null_optional_fields = false });
-            defer allocator.free(payload);
-
-            break :create try self.client.getJson(models.IDResponse, .{
-                .target = target.writer.buffered(),
-                .method = .post,
-                .expected_status = .created,
-                .content_type = "application/json",
-                .payload = payload,
-                .timeout = options.timeout,
-            });
-        };
+        const created = try self.execCreate(&target, name_or_id, options, false);
         defer created.deinit();
 
         const exec_id: std.Uri.Component = .{ .raw = created.value.Id };
@@ -448,7 +502,49 @@ pub const Containers = struct {
             try docker_stream.copy(&response, .multiplexed, output, true);
         }
 
-        target.clearRetainingCapacity();
+        return self.execExitCode(created.value.Id, options.timeout);
+    }
+
+    fn execCreate(
+        self: Containers,
+        target: *std.Io.Writer.Allocating,
+        name_or_id: []const u8,
+        options: ExecOptions,
+        interactive: bool,
+    ) !std.json.Parsed(models.IDResponse) {
+        const container_id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.ExecCreate,
+            .{std.fmt.alt(container_id, .formatEscaped)},
+            .{},
+        );
+        const allocator = self.client.allocator;
+        const payload = try std.json.Stringify.valueAlloc(allocator, .{
+            .Cmd = options.command,
+            .Env = options.environment,
+            .User = options.user,
+            .WorkingDir = options.working_dir,
+            .AttachStdin = interactive,
+            .AttachStdout = true,
+            .AttachStderr = true,
+            .Tty = interactive,
+        }, .{ .emit_null_optional_fields = false });
+        defer allocator.free(payload);
+        return self.client.getJson(models.IDResponse, .{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .expected_status = .created,
+            .content_type = "application/json",
+            .payload = payload,
+            .timeout = options.timeout,
+        });
+    }
+
+    fn execExitCode(self: Containers, id: []const u8, timeout: std.Io.Timeout) !i64 {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        const exec_id: std.Uri.Component = .{ .raw = id };
         try writeEndpointTarget(
             &target.writer,
             Endpoints.ExecInspect,
@@ -460,7 +556,7 @@ pub const Containers = struct {
             ExitCode: ?i64 = null,
         }, .{
             .target = target.writer.buffered(),
-            .timeout = options.timeout,
+            .timeout = timeout,
         });
         defer inspected.deinit();
 
@@ -778,6 +874,7 @@ const RuntimeTestResponse = struct {
     status: std.http.Status = .ok,
     request_json: ?[]const u8 = null,
     close_delimited: bool = false,
+    upgraded_input: ?[]const u8 = null,
 };
 
 test "Engine container name is a query option and conflicts propagate" {
@@ -931,6 +1028,18 @@ fn serveRuntimeTest(
             const bytes = try body.allocRemaining(std.testing.allocator, .limited(buffer.len));
             defer std.testing.allocator.free(bytes);
             try std.testing.expectEqualStrings(expected, bytes);
+        }
+
+        if (response.upgraded_input) |expected| {
+            try writer.interface.writeAll(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" ++
+                    "Upgrade: tcp\r\n\r\n$ ",
+            );
+            try writer.interface.flush();
+            try std.testing.expectEqualStrings(expected, try reader.interface.take(expected.len));
+            try writer.interface.writeAll("bye\n");
+            try writer.interface.flush();
+            continue;
         }
 
         var chunk_buffer: [32]u8 = undefined;
@@ -1358,6 +1467,57 @@ fn testExec(
     } else |err| {
         try std.testing.expectError(err, result);
     }
+    try task.await(io);
+}
+
+test "container exec interactive preserves prompt bytes and exchanges terminal input" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/exec",
+            .method = .POST,
+            .status = .created,
+            .chunks = &.{"{\"Id\":\"exec-id\"}"},
+            .request_json = "{\"Cmd\":[\"/bin/sh\"],\"AttachStdin\":true," ++
+                "\"AttachStdout\":true,\"AttachStderr\":true,\"Tty\":true}",
+        },
+        .{
+            .target = "/v1.55/exec/exec-id/start",
+            .method = .POST,
+            .chunks = &.{},
+            .request_json = "{\"Detach\":false,\"Tty\":true}",
+            .upgraded_input = "exit 7\n",
+        },
+        .{ .target = "/v1.55/exec/exec-id/resize?h=24&w=80", .method = .POST, .chunks = &.{} },
+        .{ .target = "/v1.55/exec/exec-id/json", .chunks = &.{"{\"Running\":false,\"ExitCode\":7}"} },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    var session = try client.containers().execInteractive("job", .{
+        .command = &.{"/bin/sh"},
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+    });
+    defer session.deinit();
+    try std.testing.expectEqualStrings("$ ", try session.reader().take(2));
+    try session.writer().writeAll("exit 7\n");
+    try session.writer().flush();
+    try std.testing.expectEqualStrings("bye\n", try session.reader().take(4));
+    try std.testing.expectError(error.EndOfStream, session.reader().takeByte());
+    try session.resize(.{ .rows = 24, .columns = 80 });
+    try std.testing.expectEqual(@as(i64, 7), try session.exitCode());
     try task.await(io);
 }
 

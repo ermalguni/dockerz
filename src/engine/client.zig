@@ -50,6 +50,7 @@ pub const Client = struct {
         content_type: ?[]const u8 = null,
         registry_auth: ?[]const u8 = null,
         stream: bool = false,
+        upgrade_tcp: bool = false,
         timeout: std.Io.Timeout = .{
             .duration = .{
                 .raw = .fromSeconds(3),
@@ -146,6 +147,11 @@ pub const Client = struct {
 
         try headers.put("Accept-Encoding", "identity");
 
+        if (options.upgrade_tcp) {
+            try headers.put("Connection", "Upgrade");
+            try headers.put("Upgrade", "tcp");
+        }
+
         if (options.content_type) |content_type| {
             try headers.put("Content-Type", content_type);
         }
@@ -165,13 +171,18 @@ pub const Client = struct {
             .max_redirects = 0,
             .decompress = false,
             .timeout = options.timeout,
-            .stream = options.stream,
+            .stream = options.stream or options.upgrade_tcp,
             .unix_socket_path = switch (self.transport) {
                 .unix => |unix| unix.socket_path,
                 .tcp => null,
             },
         });
         errdefer response.deinit();
+
+        // An upgraded connection must never be returned to the HTTP pool.
+        if (response.status() == .switching_protocols) {
+            if (response.owner) |owner| owner.closing = true;
+        }
 
         response.max_response_size = @min(
             response.max_response_size,
@@ -198,6 +209,12 @@ pub const Client = struct {
                 .conflict => error.Conflict,
                 else => error.UnexpectedHttpStatus,
             };
+        }
+
+        if (options.upgrade_tcp) {
+            const upgrade = response.headers().get("Upgrade") orelse
+                return error.InvalidUpgrade;
+            if (!std.ascii.eqlIgnoreCase(upgrade, "tcp")) return error.InvalidUpgrade;
         }
 
         if (response.contentEncoding() != .identity) {

@@ -25,6 +25,13 @@ pub const Logs: Endpoint = .{
 pub const ExecCreate: Endpoint = .{ .path = "/containers/{f}/exec" };
 pub const ExecStart: Endpoint = .{ .path = "/exec/{f}/start" };
 pub const ExecInspect: Endpoint = .{ .path = "/exec/{f}/json" };
+pub const ExecResize: Endpoint = .{
+    .path = "/exec/{f}/resize",
+    .query = &.{
+        .{ .field = "rows", .name = "h", .tag = .uint },
+        .{ .field = "columns", .name = "w", .tag = .uint },
+    },
+};
 
 pub const Wait: Endpoint = .{
     .path = "/containers/{f}/wait",
