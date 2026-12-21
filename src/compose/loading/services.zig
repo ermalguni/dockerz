@@ -90,12 +90,20 @@ pub fn parseService(
             "network",
             "environment",
             "networks",
+            "network_mode",
             "restart",
             "ports",
             "volumes",
             "depends_on",
         },
     );
+
+    const network_mode = if (map.get("network_mode")) |value_mode|
+        try parseNetworkMode(allocator, value_mode)
+    else
+        null;
+    const attachments = map.get("networks");
+    if (network_mode != null and attachments != null) return error.ConflictingServiceNetworks;
 
     return .{
         .name = try allocator.dupe(u8, name),
@@ -114,11 +122,11 @@ pub fn parseService(
             try parseEnvironment(allocator, v)
         else
             &.{},
-        .networks = try parseNetworkAttachments(
-            allocator,
-            map.get("networks"),
-            networks,
-        ),
+        .networks = if (network_mode == null)
+            try parseNetworkAttachments(allocator, attachments, networks)
+        else
+            &.{},
+        .network_mode = network_mode,
         .restart = if (map.get("restart")) |v| try parseRestart(v) else .no,
         .ports = if (map.get("ports")) |v| try ports.parse(allocator, v) else &.{},
         .mounts = if (map.get("volumes")) |v|
@@ -130,6 +138,20 @@ pub fn parseService(
         else
             &.{},
     };
+}
+
+fn parseNetworkMode(allocator: std.mem.Allocator, value: Yaml.Value) !model.NetworkMode {
+    const text = value.asScalar() orelse return error.InvalidNetworkMode;
+    if (std.mem.eql(u8, text, "bridge")) return .bridge;
+    if (std.mem.eql(u8, text, "host")) return .host;
+    if (std.mem.eql(u8, text, "none")) return .none;
+
+    const separator = std.mem.findScalar(u8, text, ':') orelse return error.InvalidNetworkMode;
+    const kind = text[0..separator];
+    const target = text[separator + 1 ..];
+    if (std.mem.eql(u8, kind, "service")) return .{ .service = try allocator.dupe(u8, target) };
+    if (std.mem.eql(u8, kind, "container")) return .{ .container = try allocator.dupe(u8, target) };
+    return error.InvalidNetworkMode;
 }
 
 fn parseDependencies(allocator: std.mem.Allocator, value: Yaml.Value) ![]const []const u8 {

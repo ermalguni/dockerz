@@ -31,6 +31,7 @@ const ServicePlan = struct {
         replace: Replacement,
     },
     request: containers.ContainerCreateRequest,
+    network_donor: ?usize,
 };
 
 const Replacement = struct {
@@ -72,13 +73,14 @@ fn apply(
     const service_order = try project.validateAndOrderServices(client.allocator);
     defer if (service_order) |order| client.allocator.free(order);
 
+    const a = report.arena.allocator();
+    // Resolve external donors before image pulls or project resource mutations.
+    const external_modes = try resolveExternalNetworkModes(client, a, project.services);
     const labels = options.labels;
     const missing_volumes = try volumes.prepare(client, project, labels, report);
     const network_label = labels.network;
     const hash_label = labels.hash;
     const service_label = labels.service;
-
-    const a = report.arena.allocator();
 
     try report.cleanup_errors.ensureTotalCapacity(a, 2 * project.services.len + project.networks.len);
     try report.created_containers.ensureTotalCapacity(a, project.services.len);
@@ -150,23 +152,34 @@ fn apply(
         );
     }
 
-    // Check every existing service before creating project resources
-    // or starting containers. Image pulls may populate Docker's cache.
+    // Inspect donors first so a replacement or creation propagates through the plan
+    // without mutating resources or resolving service references to obsolete IDs.
     var replacement_count: usize = 0;
     var resolved_images: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer resolved_images.deinit(client.allocator);
-    for (project.services, services) |service, *plan| {
+    for (0..services.len) |position| {
+        const index = if (service_order) |order| order[position] else position;
+        const service = project.services[index];
+        const plan = &services[index];
         const entry = try resolved_images.getOrPut(client.allocator, service.image);
         if (!entry.found_existing) {
             entry.value_ptr.* = try resolveImage(client, a, service.image, options);
         }
         const image = entry.value_ptr.*;
         const env = try environment(a, service.environment);
-        const attachments = try canonicalAttachments(
-            a,
-            service,
-            project.networks,
-        );
+        const attachments = try canonicalAttachments(a, service, project.networks);
+        const donor: ?usize = if (service.network_mode) |mode| switch (mode) {
+            .service => |name| serviceIndex(project.services, name),
+            else => null,
+        } else null;
+        const network_mode: ?[]const u8 = if (service.network_mode) |mode| switch (mode) {
+            .bridge, .host, .none => @tagName(mode),
+            .container => |reference| external_modes.get(reference).?,
+            .service => switch (services[donor.?].action) {
+                .reuse => |id| try configuration.containerNetworkMode(a, id),
+                .create, .replace => null,
+            },
+        } else attachments[0].name;
 
         const restart = configuration.restartPolicy(service.restart);
         const ports = try configuration.canonicalPorts(a, service.ports);
@@ -180,8 +193,16 @@ fn apply(
             env,
             attachments,
         };
-        // Keep the existing identity for services without mounts.
-        const hash = if (mounts) |configured|
+        // Keep existing hashes for attached services; hash explicit mode declarations,
+        // not daemon IDs, so reference drift is detected independently at inspect time.
+        const hash = if (service.network_mode) |mode|
+            try digest(a, identity ++ .{.{
+                .network_mode = mode,
+                .mounts = mounts,
+                .ports = ports,
+                .restart = restart,
+            }})
+        else if (mounts) |configured|
             try digest(a, identity ++ .{.{ .mounts = configured, .ports = ports, .restart = restart }})
         else if (ports.len != 0)
             try digest(a, identity ++ .{.{ .ports = ports, .restart = restart }})
@@ -190,28 +211,11 @@ fn apply(
         else
             try digest(a, identity);
 
-        var endpoints: Value = .{ .object = .{} };
-
-        for (attachments) |attachment| {
-            var endpoint: Value = .{ .object = .{} };
-            var aliases: Value = .{
-                .array = std.json.Array.init(a),
-            };
-
-            for (attachment.aliases) |alias| {
-                try aliases.array.append(.{ .string = alias });
-            }
-
-            try endpoint.object.put(a, "Aliases", aliases);
-            try endpoints.object.put(a, attachment.name, endpoint);
-        }
-
-        var host: Value = .{ .object = .{} };
-        try host.object.put(
-            a,
-            "NetworkMode",
-            .{ .string = attachments[0].name },
-        );
+        var host: Value = .{ .object = .empty };
+        try host.object.put(a, "NetworkMode", if (network_mode) |mode|
+            .{ .string = mode }
+        else
+            .null);
         if (restart) |policy| {
             try host.object.put(a, "RestartPolicy", try policy.toJson(a));
         }
@@ -245,10 +249,12 @@ fn apply(
                     ),
                 },
                 .host_config = host,
-                .networking_config = .{
-                    .EndpointsConfig = endpoints,
-                },
+                .networking_config = if (service.network_mode == null)
+                    try configuration.configureNetworking(a, attachments)
+                else
+                    null,
             },
+            .network_donor = if (network_mode == null) donor.? else null,
         };
 
         const backup_name = if (options.container_replacement == .on_config_change) blk: {
@@ -287,8 +293,15 @@ fn apply(
             return error.ContainerNameCollision;
         }
 
+        const mode_changed = if (service.network_mode != null)
+            if (network_mode) |mode| !eq(
+                stringField(value.HostConfig orelse .null, "NetworkMode"),
+                mode,
+            ) else true
+        else
+            false;
         if (!labelIs(config.Labels, hash_label, hash) or
-            !eq(value.Image, image))
+            !eq(value.Image, image) or mode_changed)
         {
             if (options.container_replacement == .reject) return error.ConfigurationChanged;
             const state = value.State orelse return error.InvalidDaemonResponse;
@@ -303,7 +316,7 @@ fn apply(
         }
 
         try configuration.checkRestartPolicy(value.HostConfig, restart);
-        try checkAttachments(value, service, project, networks);
+        if (service.network_mode == null) try checkAttachments(value, service, project, networks);
 
         plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };
     }
@@ -369,6 +382,12 @@ fn apply(
     for (0..services.len) |position| {
         const index = if (service_order) |order| order[position] else position;
         const plan = &services[index];
+        if (plan.network_donor) |donor| {
+            const id = services[donor].action.reuse;
+            plan.request.host_config.?.object.getPtr("NetworkMode").?.* = .{
+                .string = try configuration.containerNetworkMode(a, id),
+            };
+        }
         var replacement: ?*PendingReplacement = null;
         if (plan.action == .replace) {
             const entry = &pending[pending_count];
@@ -403,8 +422,10 @@ fn apply(
         try client.containers().start(services[index].action.reuse, .{});
     }
 
-    // Starts succeeded. Backup deletion failures must not unwind the new deployment.
-    for (pending[0..pending_count]) |entry| {
+    // Delete dependent backups first so Docker can release their donors.
+    while (pending_count > 0) {
+        pending_count -= 1;
+        const entry = pending[pending_count];
         client.containers().remove(entry.backup.id, .{}) catch |err| {
             if (err != error.NotFound) {
                 recordRecovery(report, entry.name, entry.backup.id);
@@ -417,6 +438,43 @@ fn apply(
             }
         };
     }
+}
+
+fn resolveExternalNetworkModes(
+    client: *Client,
+    a: std.mem.Allocator,
+    services: []const composeModel.Service,
+) !std.StringHashMapUnmanaged([]const u8) {
+    var modes: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (services) |service| {
+        const mode = service.network_mode orelse continue;
+        if (mode != .container) continue;
+        const reference = mode.container;
+        const entry = try modes.getOrPut(a, reference);
+        if (entry.found_existing) continue;
+
+        const donor = client.containers().get(reference) catch |err| switch (err) {
+            error.NotFound => return error.ExternalContainerNotFound,
+            else => return err,
+        };
+        defer donor.deinit();
+        const id = donor.value.Id orelse return error.InvalidDaemonResponse;
+        if (id.len == 0) return error.InvalidDaemonResponse;
+        const state = donor.value.State orelse return error.InvalidDaemonResponse;
+        const running = state.Running orelse return error.InvalidDaemonResponse;
+        if (!running or state.Restarting == true)
+            return error.ExternalContainerNotRunning;
+
+        entry.value_ptr.* = try configuration.containerNetworkMode(a, id);
+    }
+    return modes;
+}
+
+fn serviceIndex(services: []const composeModel.Service, name: []const u8) usize {
+    for (services, 0..) |service, index| {
+        if (eq(service.name, name)) return index;
+    }
+    unreachable; // The project dependency graph was validated before planning.
 }
 
 fn recordRecovery(report: *Report, name: []const u8, id: []const u8) void {

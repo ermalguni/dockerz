@@ -40,6 +40,7 @@ const CreateCheck = struct {
     config: WireConfig,
     image: ?[]const u8 = null,
     label: ?*[67]u8 = null,
+    network_mode: ?[]const u8 = null,
 };
 
 const VolumeCheck = struct {
@@ -95,7 +96,9 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             const CreateRequest = struct {
                 Image: []const u8,
                 ExposedPorts: ?std.json.ArrayHashMap(std.json.Value) = null,
+                NetworkingConfig: ?std.json.Value = null,
                 HostConfig: struct {
+                    NetworkMode: []const u8,
                     RestartPolicy: ?WirePolicy = null,
                     PortBindings: ?std.json.ArrayHashMap([]const WireBinding) = null,
                     Mounts: ?[]const WireMount = null,
@@ -107,6 +110,10 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             });
             defer parsed.deinit();
             if (check.image) |image| try std.testing.expectEqualStrings(image, parsed.value.Image);
+            if (check.network_mode) |mode| {
+                try std.testing.expectEqualStrings(mode, parsed.value.HostConfig.NetworkMode);
+                try std.testing.expect(parsed.value.NetworkingConfig == null);
+            }
             try std.testing.expectEqualDeep(check.config.restart, parsed.value.HostConfig.RestartPolicy);
             try std.testing.expectEqualDeep(check.config.mounts, parsed.value.HostConfig.Mounts);
             if (check.config.ports.len == 0) {
@@ -400,6 +407,189 @@ fn dependencyCleanup(comptime id: []const u8) [2]Response {
     };
 }
 
+fn modeCreate(comptime service: []const u8, wire_mode: []const u8, label: ?*[67]u8) Response {
+    var response = dependencyCreate(service);
+    response.create = .{ .config = .{}, .network_mode = wire_mode, .label = label };
+    return response;
+}
+
+fn modeInspect(
+    a: std.mem.Allocator,
+    service: []const u8,
+    id: []const u8,
+    image: []const u8,
+    hash: []const u8,
+    mode: []const u8,
+) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, .{
+        .Id = id,
+        .Image = image,
+        .Config = .{ .Labels = .{
+            .@"io.dockerz.managed" = "true",
+            .@"com.docker.compose.project" = "demo",
+            .@"com.docker.compose.service" = service,
+            .@"com.dockerz.config-hash" = hash,
+        } },
+        .HostConfig = .{ .NetworkMode = mode },
+        .State = .{ .Running = true },
+    }, .{});
+}
+
+test "network mode sends explicit built-ins without endpoint configuration and checks reuse" {
+    const allocator = std.testing.allocator;
+    const cases: []const model.NetworkMode = &.{ .bridge, .host, .none };
+    for (cases) |mode| {
+        const services = [_]model.Service{.{
+            .name = "job",
+            .image = "alpine",
+            .networks = &.{},
+            .network_mode = mode,
+        }};
+        const project: model.Project = .{ .name = "demo", .networks = &.{}, .services = &services };
+        var label: [67]u8 = undefined;
+        try run(.up, project, .{}, &.{
+            preflight[1],
+            .{ .target = container_inspect, .status = .not_found },
+            modeCreate("job", @tagName(mode), &label),
+            start,
+        }, .{});
+        const current = try modeInspect(allocator, "job", "job-1", "image-1", &label, @tagName(mode));
+        defer allocator.free(current);
+        try run(.up, project, .{}, &.{
+            preflight[1],
+            .{ .target = container_inspect, .body = current },
+            start,
+        }, .{});
+        const drift = try modeInspect(allocator, "job", "job-1", "image-1", &label, "wrong");
+        defer allocator.free(drift);
+        try run(.up, project, .{}, &.{
+            preflight[1],
+            .{ .target = container_inspect, .body = drift },
+        }, .{ .failure = error.ConfigurationChanged });
+    }
+}
+
+test "network mode resolves external names before pulling or mutating and detects ID drift" {
+    const project: model.Project = .{
+        .name = "demo",
+        .networks = &.{},
+        .services = &.{.{
+            .name = "job",
+            .image = "alpine",
+            .networks = &.{},
+            .network_mode = .{ .container = "external-donor" },
+        }},
+    };
+    const donor_inspect = "/v1.55/containers/external-donor/json";
+    try run(.up, project, .{ .image_pull = .always }, &.{
+        .{ .target = donor_inspect, .status = .not_found },
+    }, .{ .failure = error.ExternalContainerNotFound });
+    try run(.up, project, .{ .image_pull = .always }, &.{
+        .{ .target = donor_inspect, .body = "{\"Id\":\"external-id\",\"State\":{\"Running\":false}}" },
+    }, .{ .failure = error.ExternalContainerNotRunning });
+
+    var label: [67]u8 = undefined;
+    try run(.up, project, .{}, &.{
+        .{ .target = donor_inspect, .body = "{\"Id\":\"external-id\",\"State\":{\"Running\":true}}" },
+        preflight[1],
+        .{ .target = container_inspect, .status = .not_found },
+        modeCreate("job", "container:external-id", &label),
+        start,
+    }, .{});
+
+    const allocator = std.testing.allocator;
+    const current = try modeInspect(allocator, "job", "job-1", "image-1", &label, "container:external-id");
+    defer allocator.free(current);
+    try run(.up, project, .{}, &.{
+        .{ .target = donor_inspect, .body = "{\"Id\":\"updated-id\",\"State\":{\"Running\":true}}" },
+        preflight[1],
+        .{ .target = container_inspect, .body = current },
+    }, .{ .failure = error.ConfigurationChanged });
+}
+
+test "network mode binds service chains to current IDs and replaces or rolls back in order" {
+    const project: model.Project = .{
+        .name = "demo",
+        .networks = &.{},
+        .services = &.{
+            .{ .name = "web", .image = "alpine", .networks = &.{}, .network_mode = .{ .service = "sidecar" } },
+            .{ .name = "sidecar", .image = "alpine", .networks = &.{}, .network_mode = .{ .service = "db" } },
+            .{ .name = "db", .image = "alpine", .networks = &.{}, .network_mode = .bridge },
+        },
+    };
+    const db = "/v1.55/containers/demo-db-1";
+    const sidecar = "/v1.55/containers/demo-sidecar-1";
+    const web = "/v1.55/containers/demo-web-1";
+    var db_label: [67]u8 = undefined;
+    var sidecar_label: [67]u8 = undefined;
+    var web_label: [67]u8 = undefined;
+    const started = [_]Response{
+        dependencyStart("db-1", .no_content),
+        dependencyStart("sidecar-1", .no_content),
+        dependencyStart("web-1", .no_content),
+    };
+    try run(.up, project, .{}, &([_]Response{
+        preflight[1],
+        .{ .target = db ++ "/json", .status = .not_found },
+        .{ .target = sidecar ++ "/json", .status = .not_found },
+        .{ .target = web ++ "/json", .status = .not_found },
+        modeCreate("db", "bridge", &db_label),
+        modeCreate("sidecar", "container:db-1", &sidecar_label),
+        modeCreate("web", "container:sidecar-1", &web_label),
+    } ++ started), .{});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const same_db = try modeInspect(a, "db", "db-1", "image-1", &db_label, "bridge");
+    const same_sidecar = try modeInspect(a, "sidecar", "sidecar-1", "image-1", &sidecar_label, "container:db-1");
+    const same_web = try modeInspect(a, "web", "web-1", "image-1", &web_label, "container:sidecar-1");
+    try run(.up, project, .{}, &([_]Response{
+        preflight[1],
+        .{ .target = db ++ "/json", .body = same_db },
+        .{ .target = sidecar ++ "/json", .body = same_sidecar },
+        .{ .target = web ++ "/json", .body = same_web },
+    } ++ started), .{});
+
+    const old_db = try modeInspect(a, "db", "old-db", "old-image", &db_label, "bridge");
+    const old_sidecar = try modeInspect(a, "sidecar", "old-sidecar", "image-1", &sidecar_label, "container:old-db");
+    const old_web = try modeInspect(a, "web", "old-web", "image-1", &web_label, "container:old-sidecar");
+    var replace_db = dependencyReplace("db");
+    replace_db[2] = modeCreate("db", "bridge", null);
+    var replace_sidecar = dependencyReplace("sidecar");
+    replace_sidecar[2] = modeCreate("sidecar", "container:db-1", null);
+    var replace_web = dependencyReplace("web");
+    replace_web[2] = modeCreate("web", "container:sidecar-1", null);
+    const replace = [_]Response{
+        preflight[1],
+        .{ .target = db ++ "-dockerz-rollback/json", .status = .not_found },
+        .{ .target = db ++ "/json", .body = old_db },
+        .{ .target = sidecar ++ "-dockerz-rollback/json", .status = .not_found },
+        .{ .target = sidecar ++ "/json", .body = old_sidecar },
+        .{ .target = web ++ "-dockerz-rollback/json", .status = .not_found },
+        .{ .target = web ++ "/json", .body = old_web },
+    } ++ replace_db ++ replace_sidecar ++ replace_web;
+    const options: execution.Options = .{ .container_replacement = .on_config_change };
+    try run(.up, project, options, &(replace ++ started ++ [_]Response{
+        dependencyCleanup("old-web")[1],
+        dependencyCleanup("old-sidecar")[1],
+        dependencyCleanup("old-db")[1],
+    }), .{});
+    try run(.up, project, options, &(replace ++ [_]Response{
+        started[0],
+        started[1],
+        dependencyStart("web-1", .internal_server_error),
+    } ++ dependencyCleanup("web-1") ++ dependencyCleanup("sidecar-1") ++
+        dependencyCleanup("db-1") ++ [_]Response{
+        dependencyRename("db", ""),
+        dependencyStart("old-db", .no_content),
+        dependencyRename("sidecar", ""),
+        dependencyStart("old-sidecar", .no_content),
+        dependencyRename("web", ""),
+        dependencyStart("old-web", .no_content),
+    }), .{ .failure = error.UnexpectedHttpStatus });
+}
+
 test "Compose external network uses an existing unlabeled network and never creates it" {
     var loaded = try @import("../loading/root.zig").load(std.testing.allocator,
         \\name: demo
@@ -441,8 +631,8 @@ test "Compose depends_on from YAML creates and starts dependencies first and blo
     const prepare = [_]Response{
         .{ .target = "/v1.55/networks/demo_default", .status = .not_found },
         preflight[1],
-        .{ .target = "/v1.55/containers/demo-web-1/json", .status = .not_found },
         .{ .target = "/v1.55/containers/demo-db-1/json", .status = .not_found },
+        .{ .target = "/v1.55/containers/demo-web-1/json", .status = .not_found },
         .{
             .target = "/v1.55/networks/create",
             .method = .POST,
@@ -511,8 +701,8 @@ test "Compose depends_on reuses a container when only its dependencies change" {
     project.services = &services;
 
     const responses = preflight ++ [_]Response{
-        .{ .target = container_inspect, .body = body },
         .{ .target = "/v1.55/containers/demo-db-1/json", .status = .not_found },
+        .{ .target = container_inspect, .body = body },
         dependencyCreate("db"),
         dependencyStart("db-1", .no_content),
         start,
@@ -522,7 +712,7 @@ test "Compose depends_on reuses a container when only its dependencies change" {
 
 test "Compose depends_on restores original dependencies before their dependents" {
     const responses = preflight ++
-        dependencyReplacementInspect("web") ++ dependencyReplacementInspect("db") ++
+        dependencyReplacementInspect("db") ++ dependencyReplacementInspect("web") ++
         dependencyReplace("db") ++ dependencyReplace("web") ++ [_]Response{
         dependencyStart("db-1", .no_content),
         dependencyStart("web-1", .internal_server_error),

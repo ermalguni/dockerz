@@ -9,14 +9,26 @@ The Compose loader accepts a single YAML document from memory and returns an are
 Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
-- Service: `image`, `container_name`, `command`, `environment`, `networks`, `restart`, `ports`, `volumes`, `depends_on`.
+- Service: `image`, `container_name`, `command`, `environment`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `depends_on`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
 
 Each service requires an image. Managed networks currently support only the `bridge` driver. External networks reference existing Docker networks; loading does not check their existence.
 
-Commands accept string or list form. Environment entries and service networks accept mapping or list form. Services without explicit network attachments use the default network.
+Commands accept string or list form. Environment entries and service networks accept mapping or list form. Services without `networks` or `network_mode` use the project's default network.
+
+### Network mode
+
+Set `network_mode` instead of service-level `networks`:
+
+- `bridge` uses Docker's built-in bridge rather than the project's default network.
+- `host` uses the daemon host's network; support depends on the daemon platform.
+- `none` gives the container no external network connectivity.
+- `service:db` shares the `db` service's network namespace and implicitly orders it before the dependent. Use `downProject()` for dependency-ordered teardown.
+- `container:my-db` shares the network namespace of an already running container by name or ID. Compose does not manage that container.
+
+Do not set `ports` with `host` or either namespace-sharing mode. For namespace sharing, publish ports on the container whose network namespace is shared.
 
 `restart` accepts `"no"` (the default), `always`, `unless-stopped`, `on-failure`,
 or `on-failure:N` (for example, `on-failure:3`). An omitted or zero retry limit
@@ -240,6 +252,26 @@ Pass `.{ .name = "my-web" }` as the second argument to
 `client.containers().create(request, options)`. Pass `.{}` to let Docker
 generate a name. The name is a query parameter, separate from the JSON request.
 Docker reports an occupied name as `error.Conflict`.
+
+### Network mode in the Engine API
+
+Set `NetworkMode` in the create request's `host_config` JSON object. For example, to use the daemon host's network:
+
+```zig
+var host: std.json.Value = .{ .object = .empty };
+defer host.object.deinit(allocator);
+try host.object.put(allocator, "NetworkMode", .{ .string = "host" });
+
+const created = try client.containers().create(.{
+    .config = .{ .Image = "alpine" },
+    .host_config = host,
+    .networking_config = null,
+}, .{});
+defer created.deinit();
+```
+
+The Engine also accepts `bridge`, `none`, a Docker network name, and
+`container:<name-or-id>`. `service:<name>` is Compose syntax only.
 
 ### Container logs
 

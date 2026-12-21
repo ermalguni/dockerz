@@ -71,6 +71,14 @@ pub const Mount = struct {
     read_only: bool = false,
 };
 
+pub const NetworkMode = union(enum) {
+    bridge,
+    host,
+    none,
+    service: []const u8,
+    container: []const u8,
+};
+
 pub const Service = struct {
     name: []const u8,
     image: []const u8,
@@ -78,6 +86,7 @@ pub const Service = struct {
     command: ?[]const []const u8 = null,
     environment: []EnvironmentEntry = &.{},
     networks: []const NetworkAttachment,
+    network_mode: ?NetworkMode = null,
     restart: RestartPolicy = .no,
     ports: []const Port = &.{},
     mounts: []const Mount = &.{},
@@ -109,7 +118,7 @@ pub const Project = struct {
     }
 
     /// Returns caller-owned service indices, or null when project order already suffices
-    /// because no dependencies are declared.
+    /// because there are no explicit or implicit dependencies.
     pub fn validateAndOrderServices(self: Project, scratch: std.mem.Allocator) !?[]usize {
         try self.validateConfiguration();
         return orderServices(self.services, scratch);
@@ -223,8 +232,25 @@ pub const Project = struct {
                 }
             }
 
-            if (service.networks.len == 0)
+            if (service.network_mode) |mode| {
+                if (service.networks.len != 0) return error.ConflictingServiceNetworks;
+                switch (mode) {
+                    .bridge, .none => {},
+                    .host, .service, .container => {
+                        if (service.ports.len != 0) return error.ConflictingNetworkModePorts;
+                    },
+                }
+                switch (mode) {
+                    .service => |name| if (!isValidName(name)) return error.InvalidNetworkMode,
+                    .container => |name| {
+                        if (!isValidName(name) or !std.ascii.isAlphanumeric(name[0]))
+                            return error.InvalidNetworkMode;
+                    },
+                    else => {},
+                }
+            } else if (service.networks.len == 0) {
                 return error.NoServiceNetwork;
+            }
 
             for (service.networks, 0..) |network, i| {
                 if (network.network_index >= self.networks.len) return error.UnknownNetwork;
@@ -268,27 +294,39 @@ fn matchesContainerName(project: []const u8, service: Service, name: []const u8)
 }
 
 fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usize {
-    var edge_count: usize = 0;
-    for (services) |service| edge_count += service.depends_on.len;
-    if (edge_count == 0) return null;
+    var edge_capacity: usize = 0;
+    for (services) |service| {
+        edge_capacity += service.depends_on.len;
+        if (service.network_mode) |mode| {
+            if (mode == .service) edge_capacity += 1;
+        }
+    }
+    if (edge_capacity == 0) return null;
 
+    const Edge = struct { dependent: usize, next: ?usize };
     const Node = struct {
-        remaining: usize,
+        remaining: usize = 0,
         first_edge: ?usize = null,
         seen_from: ?usize = null,
+
+        fn addEdge(node: *@This(), edges: []Edge, edge_index: *usize, dependent: usize) void {
+            node.seen_from = dependent;
+            edges[edge_index.*] = .{ .dependent = dependent, .next = node.first_edge };
+            node.first_edge = edge_index.*;
+            edge_index.* += 1;
+        }
     };
-    const Edge = struct { dependent: usize, next: ?usize };
 
     const nodes = try scratch.alloc(Node, services.len);
     defer scratch.free(nodes);
-    const edges = try scratch.alloc(Edge, edge_count);
+    const edges = try scratch.alloc(Edge, edge_capacity);
     defer scratch.free(edges);
 
     var by_name: std.StringHashMapUnmanaged(usize) = .empty;
     defer by_name.deinit(scratch);
     for (services, nodes, 0..) |service, *node, index| {
         try by_name.put(scratch, service.name, index);
-        node.* = .{ .remaining = service.depends_on.len };
+        node.* = .{};
     }
 
     // Prepend edges in reverse project order so traversal visits dependents in project order.
@@ -296,15 +334,27 @@ fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usiz
     var dependent = services.len;
     while (dependent != 0) {
         dependent -= 1;
-        for (services[dependent].depends_on) |name| {
+        const service = &services[dependent];
+        nodes[dependent].remaining = service.depends_on.len;
+        for (service.depends_on) |name| {
             const dependency = by_name.get(name) orelse return error.UnknownServiceDependency;
             if (dependency == dependent) return error.SelfServiceDependency;
             const node = &nodes[dependency];
             if (node.seen_from == dependent) return error.DuplicateServiceDependency;
-            node.seen_from = dependent;
-            edges[edge_index] = .{ .dependent = dependent, .next = node.first_edge };
-            node.first_edge = edge_index;
-            edge_index += 1;
+            node.addEdge(edges, &edge_index, dependent);
+        }
+        if (service.network_mode) |mode| {
+            if (mode == .service) {
+                const dependency = by_name.get(mode.service) orelse
+                    return error.UnknownServiceDependency;
+                if (dependency == dependent) return error.SelfServiceDependency;
+                const node = &nodes[dependency];
+                // An explicit dependency already imposes the same ordering constraint.
+                if (node.seen_from != dependent) {
+                    node.addEdge(edges, &edge_index, dependent);
+                    nodes[dependent].remaining += 1;
+                }
+            }
         }
     }
 

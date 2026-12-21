@@ -717,6 +717,48 @@ test "Engine container name is a query option and conflicts propagate" {
     try task.await(io);
 }
 
+test "Engine network mode is serialized inside HostConfig" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const modes = .{ "bridge", "host", "none", "container:donor", "custom-net" };
+    var responses: [modes.len]RuntimeTestResponse = undefined;
+    inline for (modes, &responses) |mode, *response| {
+        response.* = .{
+            .target = "/v1.55/containers/create",
+            .method = .POST,
+            .status = .created,
+            .request_json = "{\"Image\":\"alpine\",\"HostConfig\":{\"NetworkMode\":\"" ++ mode ++ "\"}}",
+            .chunks = &.{"{\"Id\":\"test-id\",\"Warnings\":[]}"},
+        };
+    }
+
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    var host: std.json.Value = .{ .object = .empty };
+    defer host.object.deinit(allocator);
+    inline for (modes) |mode| {
+        try host.object.put(allocator, "NetworkMode", .{ .string = mode });
+        const created = try client.containers().create(.{
+            .config = .{ .Image = "alpine" },
+            .host_config = host,
+            .networking_config = null,
+        }, .{});
+        defer created.deinit();
+    }
+    try task.await(io);
+}
+
 fn serveRuntimeTest(
     io: std.Io,
     listener: *std.Io.net.Server,

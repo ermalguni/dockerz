@@ -259,6 +259,27 @@ pub fn checkAttachments(
     }
 }
 
+pub fn containerNetworkMode(a: Allocator, id: []const u8) ![]const u8 {
+    return a.print("container:{s}", .{id});
+}
+
+pub fn configureNetworking(
+    a: Allocator,
+    attachments: []const NetworkAttachment,
+) !dockerApiModel.NetworkingConfig {
+    var endpoints: Value = .{ .object = .empty };
+    for (attachments) |attachment| {
+        var aliases: std.json.Array = .init(a);
+        try aliases.ensureTotalCapacity(attachment.aliases.len);
+        for (attachment.aliases) |alias| aliases.appendAssumeCapacity(.{ .string = alias });
+
+        var endpoint: Value = .{ .object = .empty };
+        try endpoint.object.put(a, "Aliases", .{ .array = aliases });
+        try endpoints.object.put(a, attachment.name, endpoint);
+    }
+    return .{ .EndpointsConfig = endpoints };
+}
+
 pub fn canonicalAttachments(
     a: Allocator,
     service: composeModel.Service,

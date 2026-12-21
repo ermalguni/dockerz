@@ -13,6 +13,7 @@ pub const Port = model.Port;
 pub const Volume = model.Volume;
 pub const Mount = model.Mount;
 pub const Network = model.Network;
+pub const NetworkMode = model.NetworkMode;
 pub const NetworkAttachment = model.NetworkAttachment;
 pub const EnvironmentEntry = model.EnvironmentEntry;
 pub const ManagedNetwork = model.ManagedNetwork;
@@ -69,4 +70,5 @@ test {
     _ = @import("execution/configuration.zig");
     _ = @import("execution/ownership.zig");
     _ = @import("execution/executor_test.zig");
+    _ = @import("execution/network_mode_test.zig");
 }

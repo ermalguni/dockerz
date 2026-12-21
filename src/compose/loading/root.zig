@@ -109,6 +109,7 @@ pub fn load(
     while (service_iterator.next()) |entry| {
         const service = entry.value_ptr.asMap() orelse return error.ExpectedServiceMapping;
 
+        if (service.get("network_mode") != null) continue;
         if (try referencesDefaultNetwork(service.get("networks"))) {
             needs_default = true;
         }
@@ -458,6 +459,114 @@ test "explicit default resolves before implicit user and owns source data" {
         "demo_default",
         project.networks[explicit].engine_name,
     );
+}
+
+test "Compose network mode bypasses project default attachments" {
+    const allocator = std.testing.allocator;
+    var loaded = try load(allocator,
+        \\name: demo
+        \\services:
+        \\  gateway:
+        \\    image: alpine
+        \\    network_mode: bridge
+        \\    ports: ['8080:80']
+        \\  host-app:
+        \\    image: alpine
+        \\    network_mode: host
+        \\  offline:
+        \\    image: alpine
+        \\    network_mode: none
+        \\  sidecar:
+        \\    image: alpine
+        \\    network_mode: 'service:gateway'
+        \\  external:
+        \\    image: alpine
+        \\    network_mode: 'container:other.app'
+    , .{});
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 0), loaded.value.networks.len);
+    const modes = [_]model.NetworkMode{
+        .bridge, .host, .none, .{ .service = "gateway" }, .{ .container = "other.app" },
+    };
+    for (loaded.value.services, modes) |service, mode| {
+        try std.testing.expectEqualDeep(mode, service.network_mode.?);
+        try std.testing.expectEqual(@as(usize, 0), service.networks.len);
+    }
+}
+
+test "Compose network mode orders implicit and explicit dependencies with overlap" {
+    const allocator = std.testing.allocator;
+    var loaded = try load(allocator,
+        \\name: demo
+        \\services:
+        \\  frontend:
+        \\    image: alpine
+        \\    network_mode: 'service:sidecar'
+        \\    depends_on: [cache]
+        \\  sidecar:
+        \\    image: alpine
+        \\    network_mode: 'service:database'
+        \\    depends_on: [database]
+        \\  cache:
+        \\    image: alpine
+        \\  database:
+        \\    image: alpine
+        \\    network_mode: bridge
+    , .{});
+    defer loaded.deinit();
+    const order = (try loaded.value.validateAndOrderServices(allocator)) orelse
+        return error.MissingServiceOrder;
+    defer allocator.free(order);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 1, 0 }, order);
+    try std.testing.expectEqual(@as(usize, 1), loaded.value.networks.len);
+    try std.testing.expectEqualStrings("demo_default", loaded.value.networks[0].engine_name);
+    try std.testing.expectEqual(@as(usize, 0), loaded.value.services[2].networks[0].network_index);
+
+    var invalid = loaded.value.services[0];
+    invalid.networks = loaded.value.services[2].networks;
+    var project = loaded.value;
+    project.services = &.{invalid};
+    try std.testing.expectError(error.ConflictingServiceNetworks, project.validate(allocator));
+}
+
+test "Compose network mode rejects malformed combinations and invalid dependencies" {
+    const allocator = std.testing.allocator;
+    const prefix = "name: demo\nservices:\n  web:\n    image: alpine\n    network_mode: ";
+    const db = "  db:\n    image: alpine\n";
+    for ([_]struct { suffix: []const u8, expected: anyerror }{
+        .{ .suffix = "null\n", .expected = error.InvalidNetworkMode },
+        .{ .suffix = "[host]\n", .expected = error.InvalidNetworkMode },
+        .{ .suffix = "default\n", .expected = error.InvalidNetworkMode },
+        .{ .suffix = "'service:'\n", .expected = error.InvalidNetworkMode },
+        .{ .suffix = "'container:bad/name'\n", .expected = error.InvalidNetworkMode },
+        .{ .suffix = "'container:-bad'\n", .expected = error.InvalidNetworkMode },
+        .{ .suffix = "host\n    networks: null\n", .expected = error.ConflictingServiceNetworks },
+        .{ .suffix = "bridge\n    networks: []\n", .expected = error.ConflictingServiceNetworks },
+        .{ .suffix = "none\n    networks: [default]\n", .expected = error.ConflictingServiceNetworks },
+        .{ .suffix = "host\n    ports: [80]\n", .expected = error.ConflictingNetworkModePorts },
+        .{
+            .suffix = "'service:db'\n    ports: [80]\n" ++ db,
+            .expected = error.ConflictingNetworkModePorts,
+        },
+        .{
+            .suffix = "'container:db'\n    ports: [80]\n",
+            .expected = error.ConflictingNetworkModePorts,
+        },
+        .{ .suffix = "'service:missing'\n", .expected = error.UnknownServiceDependency },
+        .{ .suffix = "'service:web'\n", .expected = error.SelfServiceDependency },
+        .{
+            .suffix = "'service:db'\n    depends_on: [db, db]\n" ++ db,
+            .expected = error.DuplicateServiceDependency,
+        },
+        .{
+            .suffix = "'service:db'\n" ++ db ++ "    depends_on: [web]\n",
+            .expected = error.ServiceDependencyCycle,
+        },
+    }) |case| {
+        const source = try std.mem.concat(allocator, u8, &.{ prefix, case.suffix });
+        defer allocator.free(source);
+        try std.testing.expectError(case.expected, load(allocator, source, .{}));
+    }
 }
 
 test "Compose restart loader accepts supported policies and normalizes unlimited retries" {
