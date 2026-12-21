@@ -8,6 +8,25 @@ const docker_stream = @import("stream.zig");
 pub const StreamFormat = docker_stream.Format;
 pub const StreamOutput = docker_stream.Output;
 
+const directory = @import("directory.zig");
+pub const DirectoryEntry = directory.Entry;
+pub const DirectoryListing = directory.Listing;
+pub const ListDirectoryOptions = directory.Options;
+
+pub const ArchiveOptions = struct {
+    /// Maximum tar bytes to write. Null leaves the stream unbounded.
+    max_archive_bytes: ?u64 = null,
+    /// Applies through receipt of response headers, not the streamed body.
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const ReadFileOptions = struct {
+    /// Maximum regular-file payload size, excluding tar headers and padding.
+    max_file_bytes: u64,
+    /// Applies through receipt of response headers, not the streamed body.
+    timeout: std.Io.Timeout = .none,
+};
+
 pub const LogOptions = struct {
     follow: bool = false,
     timestamps: bool = false,
@@ -229,6 +248,87 @@ pub const Containers = struct {
             .additional_expected_status = .not_modified,
         });
         defer resp.deinit();
+    }
+
+    /// Streams Docker's tar archive verbatim. The caller owns and flushes the writer.
+    /// On failure, the writer may contain partial output.
+    pub fn downloadArchive(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        destination: *std.Io.Writer,
+        options: ArchiveOptions,
+    ) !void {
+        var response = try self.requestArchive(name_or_id, path, options.timeout);
+        defer response.deinit();
+
+        var buffer: [1]u8 = undefined;
+        var body = try response.reader(&buffer);
+        copyArchive(&body.interface, destination, options.max_archive_bytes) catch |err|
+            return if (err == error.ReadFailed) body.err orelse err else err;
+    }
+
+    /// Streams only the payload of a single regular-file archive entry.
+    /// The caller owns and flushes the writer, which may contain partial output on failure.
+    pub fn readFile(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        destination: *std.Io.Writer,
+        options: ReadFileOptions,
+    ) !void {
+        var response = try self.requestArchive(name_or_id, path, options.timeout);
+        defer response.deinit();
+
+        var buffer: [4096]u8 = undefined;
+        var body = try response.reader(&buffer);
+        copyArchiveFile(&body.interface, destination, options.max_file_bytes) catch |err|
+            return if (err == error.ReadFailed) body.err orelse err else err;
+    }
+
+    /// Lists the immediate children of an absolute container path, in unspecified order.
+    /// Docker sends a recursive archive; both limits must accommodate the requested directory.
+    /// The caller owns the returned listing and must call deinit.
+    pub fn listDirectory(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        options: ListDirectoryOptions,
+    ) !DirectoryListing {
+        if (path.len == 0 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidContainerPath;
+        // A trailing dot makes Docker rebase the root archive to relative names.
+        const archive_path = if (std.mem.eql(u8, path, "/")) "/." else path;
+        var response = try self.requestArchive(name_or_id, archive_path, options.timeout);
+        defer response.deinit();
+
+        var buffer: [4096]u8 = undefined;
+        var body = try response.reader(&buffer);
+        return directory.read(self.client.allocator, &body.interface, options) catch |err|
+            return if (err == error.ReadFailed) body.err orelse err else err;
+    }
+
+    fn requestArchive(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        timeout: std.Io.Timeout,
+    ) !@import("dusty").ClientResponse {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Archive,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{ .path = path },
+        );
+        return self.client.request(.{
+            .target = target.writer.buffered(),
+            .stream = true,
+            .timeout = timeout,
+        });
     }
 
     /// Streams logs to the supplied writers and requests only their corresponding channels.
@@ -759,6 +859,55 @@ test "Engine network mode is serialized inside HostConfig" {
     try task.await(io);
 }
 
+fn copyArchive(
+    reader: *std.Io.Reader,
+    destination: *std.Io.Writer,
+    max_archive_bytes: ?u64,
+) !void {
+    var remaining = max_archive_bytes orelse {
+        _ = try reader.streamRemaining(destination);
+        return;
+    };
+    while (remaining != 0) {
+        const count = reader.stream(destination, .limited64(remaining)) catch |err|
+            switch (err) {
+                error.EndOfStream => return,
+                else => return err,
+            };
+        remaining -= count;
+    }
+    _ = reader.peekByte() catch |err| switch (err) {
+        error.EndOfStream => return,
+        else => return err,
+    };
+    return error.ResponseTooLarge;
+}
+
+fn copyArchiveFile(
+    reader: *std.Io.Reader,
+    destination: *std.Io.Writer,
+    max_file_bytes: u64,
+) !void {
+    var name_buffer: [4096]u8 = undefined;
+    var link_buffer: [4096]u8 = undefined;
+    var archive: std.tar.Iterator = .init(reader, .{
+        .file_name_buffer = &name_buffer,
+        .link_name_buffer = &link_buffer,
+    });
+    const file = (try archive.next()) orelse return error.ExpectedRegularFile;
+    if (file.kind != .file) return error.ExpectedRegularFile;
+    if (file.size > max_file_bytes) return error.ResponseTooLarge;
+
+    try archive.streamRemaining(file, destination);
+    if (try archive.next() != null) return error.ExpectedSingleFile;
+
+    // The iterator stops at the first zero header (or EOF). Require the second
+    // zero block and finish the HTTP body to detect truncated transfer framing.
+    const end = try reader.takeArray(512);
+    if (!std.mem.allEqual(u8, end, 0)) return error.InvalidArchiveEnd;
+    _ = try reader.discardRemaining();
+}
+
 fn serveRuntimeTest(
     io: std.Io,
     listener: *std.Io.net.Server,
@@ -802,6 +951,227 @@ fn serveRuntimeTest(
         }
         try body.end();
     }
+}
+
+fn archiveTestHeader(kind: u8, size: u8) [512]u8 {
+    var header: [512]u8 = @splat(0);
+    header[0] = 'f';
+    header[100] = '0';
+    header[124] = '0' + size;
+    @memset(header[148..156], ' ');
+    header[156] = kind;
+    var checksum: usize = 0;
+    for (header) |byte| checksum += byte;
+    _ = std.fmt.bufPrint(header[148..154], "{o:0>6}", .{checksum}) catch unreachable;
+    header[154] = 0;
+    return header;
+}
+
+fn directoryTestHeader(name: []const u8, kind: u8) [512]u8 {
+    var header = archiveTestHeader(kind, 0);
+    @memset(header[0..100], 0);
+    @memcpy(header[0..name.len], name);
+    @memset(header[148..156], ' ');
+    var checksum: usize = 0;
+    for (header) |byte| checksum += byte;
+    _ = std.fmt.bufPrint(header[148..154], "{o:0>6}", .{checksum}) catch unreachable;
+    header[154] = 0;
+    return header;
+}
+
+test "container directory lists only immediate children and rejects incomplete results" {
+    const tar = directoryTestHeader("dir/", '5') ++
+        directoryTestHeader("dir/.hidden", '0') ++
+        directoryTestHeader("dir/sub/", '5') ++
+        directoryTestHeader("dir/sub/grandchild", '0') ++
+        directoryTestHeader("dir/link", '2') ++
+        directoryTestHeader("dir/hard", '1') ++ @as([1024]u8, @splat(0));
+    const allocator = std.testing.allocator;
+    var reader: std.Io.Reader = .fixed(&tar);
+    var listing = try directory.read(allocator, &reader, .{
+        .max_archive_bytes = tar.len,
+        .max_entries = 4,
+    });
+    defer listing.deinit();
+    try std.testing.expectEqual(4, listing.entries.len);
+    try std.testing.expectEqualStrings(".hidden", listing.entries[0].name);
+    try std.testing.expectEqual(@as(?u64, 0), listing.entries[0].size_bytes);
+    try std.testing.expectEqual(.directory, listing.entries[1].kind);
+    try std.testing.expectEqual(.symlink, listing.entries[2].kind);
+    try std.testing.expectEqual(.hardlink, listing.entries[3].kind);
+
+    reader = .fixed(&tar);
+    try std.testing.expectError(error.ResponseTooLarge, directory.read(allocator, &reader, .{
+        .max_archive_bytes = tar.len - 1,
+        .max_entries = 4,
+    }));
+    reader = .fixed(&tar);
+    try std.testing.expectError(error.TooManyDirectoryEntries, directory.read(
+        allocator,
+        &reader,
+        .{ .max_archive_bytes = tar.len, .max_entries = 3 },
+    ));
+    reader = .fixed(tar[0 .. tar.len - 1]);
+    try std.testing.expectError(error.EndOfStream, directory.read(
+        allocator,
+        &reader,
+        .{ .max_archive_bytes = tar.len, .max_entries = 4 },
+    ));
+}
+
+test "container directory distinguishes empty directories, files and invalid paths" {
+    const allocator = std.testing.allocator;
+    const end: [1024]u8 = @splat(0);
+    const empty = directoryTestHeader("./", '5') ++ end;
+    const invalid = directoryTestHeader("./", '5') ++ directoryTestHeader("../escape", '0') ++ end;
+    const file = directoryTestHeader("file", '0') ++ end;
+    const options: ListDirectoryOptions = .{ .max_archive_bytes = invalid.len, .max_entries = 0 };
+    var reader: std.Io.Reader = .fixed(&empty);
+    var listing = try directory.read(allocator, &reader, options);
+    defer listing.deinit();
+    try std.testing.expectEqual(0, listing.entries.len);
+    reader = .fixed(&invalid);
+    try std.testing.expectError(error.InvalidArchivePath, directory.read(allocator, &reader, options));
+    reader = .fixed(&file);
+    try std.testing.expectError(error.NotDirectory, directory.read(allocator, &reader, options));
+}
+
+test "integration: container directory lists and opens files in a stopped container" {
+    if (!@import("test_options").docker_integration) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const image = std.testing.environ.getAlloc(allocator, "DOCKERZ_TEST_IMAGE") catch |err|
+        switch (err) {
+            error.EnvironmentVariableMissing => return error.SkipZigTest,
+            else => return err,
+        };
+    defer allocator.free(image);
+    var client = try Client.init(allocator, std.testing.io, .{});
+    defer client.deinit();
+    try client.connect();
+    const containers = client.containers();
+    const created = try containers.create(.{
+        .config = .{ .Image = image },
+        .host_config = null,
+        .networking_config = null,
+    }, .{});
+    defer created.deinit();
+    const id = created.value.Id;
+    defer containers.remove(id, .{}) catch |err| {
+        std.log.err("Failed to remove directory test container: {s}", .{@errorName(err)});
+    };
+
+    const options: ListDirectoryOptions = .{
+        .max_archive_bytes = 32 * 1024 * 1024,
+        .max_entries = 512,
+    };
+    var root = try containers.listDirectory(id, "/", options);
+    defer root.deinit();
+    for (root.entries) |entry| {
+        if (std.mem.eql(u8, entry.name, "etc") and entry.kind == .directory) break;
+    } else return error.MissingEtcDirectory;
+    var etc = try containers.listDirectory(id, "/etc", options);
+    defer etc.deinit();
+    const size = for (etc.entries) |entry| {
+        if (std.mem.eql(u8, entry.name, "passwd") and entry.kind == .file) break entry.size_bytes.?;
+    } else return error.MissingPasswdFile;
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try containers.readFile(id, "/etc/passwd", &writer, .{ .max_file_bytes = buffer.len });
+    try std.testing.expectEqual(size, writer.buffered().len);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "root:"));
+}
+
+test "container archive streams binary files and enforces limits" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const path = "/a b+&%";
+    const target = "/v1.55/containers/job/archive?path=%2Fa%20b%2B%26%25";
+    const payload = "\x00\xff\n";
+    const header = archiveTestHeader('0', payload.len);
+    const directory_header = archiveTestHeader('5', 0);
+    const link = archiveTestHeader('2', 0);
+    const padding: [509 + 1024]u8 = @splat(0);
+    const chunks: []const []const u8 = &.{ &header, payload[0..1], payload[1..], &padding };
+    const success: RuntimeTestResponse = .{ .target = target, .chunks = chunks };
+    const cases = [_]RuntimeTestResponse{
+        success,
+        success,
+        success,
+        success,
+        .{ .target = target, .chunks = &.{&directory_header} },
+        .{ .target = target, .chunks = &.{&link} },
+        .{ .target = target, .chunks = &.{ &header, payload[0..1] } },
+        .{ .target = target, .chunks = &.{"{\"message\":\"missing path\"}"}, .status = .not_found },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &cases });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    var bytes: [2048]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&bytes);
+    try containers.downloadArchive("job", path, &output, .{ .max_archive_bytes = bytes.len });
+    try std.testing.expectEqualSlices(u8, &header, bytes[0..512]);
+    try std.testing.expectEqualSlices(u8, payload, bytes[512..515]);
+    try std.testing.expectEqualSlices(u8, &padding, bytes[515..]);
+
+    output = .fixed(&bytes);
+    try std.testing.expectError(error.ResponseTooLarge, containers.downloadArchive(
+        "job",
+        path,
+        &output,
+        .{ .max_archive_bytes = bytes.len - 1 },
+    ));
+    try std.testing.expectEqual(bytes.len - 1, output.buffered().len);
+
+    output = .fixed(&bytes);
+    const options: ReadFileOptions = .{ .max_file_bytes = payload.len };
+    try containers.readFile("job", path, &output, options);
+    try std.testing.expectEqualSlices(u8, payload, output.buffered());
+
+    output = .fixed(&bytes);
+    try std.testing.expectError(error.ResponseTooLarge, containers.readFile(
+        "job",
+        path,
+        &output,
+        .{ .max_file_bytes = payload.len - 1 },
+    ));
+    try std.testing.expectError(error.ExpectedRegularFile, containers.readFile(
+        "job",
+        path,
+        &output,
+        options,
+    ));
+    try std.testing.expectError(error.ExpectedRegularFile, containers.readFile(
+        "job",
+        path,
+        &output,
+        options,
+    ));
+    try std.testing.expectEqual(0, output.buffered().len);
+    try std.testing.expectError(error.EndOfStream, containers.readFile(
+        "job",
+        path,
+        &output,
+        options,
+    ));
+    try std.testing.expectError(error.NotFound, containers.readFile(
+        "job",
+        path,
+        &output,
+        options,
+    ));
+    try std.testing.expectEqualStrings("missing path", client.last_error.?.message.?);
+    try task.await(io);
 }
 
 fn testLogs(

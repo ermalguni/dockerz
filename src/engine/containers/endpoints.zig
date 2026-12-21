@@ -75,6 +75,13 @@ pub const Prune: Endpoint = .{
     },
 };
 
+pub const Archive: Endpoint = .{
+    .path = "/containers/{f}/archive",
+    .query = &.{
+        .{ .field = "path", .name = "path", .tag = .string },
+    },
+};
+
 pub const Get: Endpoint = .{
     .path = "/containers/{f}/json",
 };
