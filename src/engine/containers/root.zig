@@ -12,6 +12,9 @@ const directory = @import("directory.zig");
 pub const DirectoryEntry = directory.Entry;
 pub const DirectoryListing = directory.Listing;
 pub const ListDirectoryOptions = directory.Options;
+const walk = @import("walk.zig");
+pub const WalkDirectoryOptions = walk.Options;
+pub const PathListing = walk.Listing;
 
 pub const ArchiveOptions = struct {
     /// Maximum tar bytes to write. Null leaves the stream unbounded.
@@ -352,6 +355,60 @@ pub const Containers = struct {
         var body = try response.reader(&buffer);
         return directory.read(self.client.allocator, &body.interface, options) catch |err|
             return if (err == error.ReadFailed) body.err orelse err else err;
+    }
+
+    /// Lists the immediate children of an absolute container path using `find -print0` via exec.
+    /// Returns full paths. The caller owns the returned listing and must call deinit.
+    pub fn walkDirectory(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        options: WalkDirectoryOptions,
+    ) !PathListing {
+        if (path.len == 0 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidContainerPath;
+
+        var listing = PathListing{ .paths = &.{}, .arena = .init(self.client.allocator) };
+        errdefer listing.deinit();
+
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer paths.deinit(self.client.allocator);
+
+        var stdout_buf: [4096]u8 = undefined;
+        var path_writer = walk.PathCollectorWriter.init(
+            self.client.allocator,
+            listing.arena.allocator(),
+            &paths,
+            &stdout_buf,
+            options.max_entries,
+            options.max_path_bytes,
+        );
+        defer path_writer.deinit();
+
+        const stderr_buf = try self.client.allocator.alloc(u8, options.max_stderr_bytes);
+        defer self.client.allocator.free(stderr_buf);
+        var stderr_writer = std.Io.Writer.fixed(stderr_buf);
+
+        const exit_code = self.exec(
+            name_or_id,
+            .{
+                .command = &.{ "find", path, "-mindepth", "1", "-maxdepth", "1", "-print0" },
+                .timeout = options.timeout,
+            },
+            .{
+                .stdout = &path_writer.interface,
+                .stderr = &stderr_writer,
+            },
+        ) catch |err| {
+            return path_writer.collect_err orelse err;
+        };
+
+        if (exit_code != 0) {
+            return walk.mapFindError(stderr_writer.buffered());
+        }
+
+        listing.paths = try listing.arena.allocator().dupe([]const u8, paths.items);
+        return listing;
     }
 
     fn requestArchive(
