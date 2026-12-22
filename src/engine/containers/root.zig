@@ -14,6 +14,7 @@ pub const DirectoryListing = directory.Listing;
 pub const ListDirectoryOptions = directory.Options;
 const walk = @import("walk.zig");
 pub const WalkDirectoryOptions = walk.Options;
+pub const ListDirectoryExecOptions = walk.Options;
 pub const PathListing = walk.Listing;
 
 pub const ArchiveOptions = struct {
@@ -336,7 +337,8 @@ pub const Containers = struct {
     }
 
     /// Lists the immediate children of an absolute container path, in unspecified order.
-    /// Docker sends a recursive archive; both limits must accommodate the requested directory.
+    /// Uses Docker's tar archive endpoint first (works on stopped and distroless containers),
+    /// and falls back to `listDirectoryExec` if the archive exceeds `max_archive_bytes`.
     /// The caller owns the returned listing and must call deinit.
     pub fn listDirectory(
         self: Containers,
@@ -346,15 +348,110 @@ pub const Containers = struct {
     ) !DirectoryListing {
         if (path.len == 0 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null)
             return error.InvalidContainerPath;
-        // A trailing dot makes Docker rebase the root archive to relative names.
-        const archive_path = if (std.mem.eql(u8, path, "/")) "/." else path;
-        var response = try self.requestArchive(name_or_id, archive_path, options.timeout);
-        defer response.deinit();
 
-        var buffer: [4096]u8 = undefined;
-        var body = try response.reader(&buffer);
-        return directory.read(self.client.allocator, &body.interface, options) catch |err|
-            return if (err == error.ReadFailed) body.err orelse err else err;
+        const tar_result: anyerror!DirectoryListing = tar: {
+            // A trailing dot makes Docker rebase the root archive to relative names.
+            const archive_path = if (std.mem.eql(u8, path, "/")) "/." else path;
+            var response = try self.requestArchive(name_or_id, archive_path, options.timeout);
+            defer response.deinit();
+
+            var buffer: [4096]u8 = undefined;
+            var body = try response.reader(&buffer);
+            break :tar directory.read(self.client.allocator, &body.interface, options) catch |err|
+                if (err == error.ReadFailed) body.err orelse err else err;
+        };
+
+        return tar_result catch |err| switch (err) {
+            error.ResponseTooLarge => self.listDirectoryExec(name_or_id, path, .{
+                .max_entries = options.max_entries,
+                .timeout = options.timeout,
+            }) catch |exec_err| switch (exec_err) {
+                error.Conflict,
+                error.ShellNotInstalled,
+                error.BadRequest,
+                error.InternalServerError,
+                => return error.ResponseTooLarge,
+                else => return exec_err,
+            },
+            else => return err,
+        };
+    }
+
+    /// Lists the immediate children of an absolute container path using a POSIX `/bin/sh` exec,
+    /// returning typed `DirectoryEntry` items (including regular-file sizes when `stat` is present).
+    /// Works on Debian/Ubuntu (`dash`) and Alpine/BusyBox (`ash`) without reading file contents.
+    /// The caller owns the returned listing and must call deinit.
+    pub fn listDirectoryExec(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        options: ListDirectoryExecOptions,
+    ) !DirectoryListing {
+        if (path.len == 0 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidContainerPath;
+
+        const script =
+            "set +f\n" ++
+            "d=${1%/}\n" ++
+            "[ -e \"$1\" ] || [ -L \"$1\" ] || { printf 'sh: %s: No such file or directory\\n' \"$1\" >&2; exit 1; }\n" ++
+            "[ -d \"$1\" ] || { printf 'sh: %s: Not a directory\\n' \"$1\" >&2; exit 1; }\n" ++
+            "[ -r \"$1\" ] || { printf 'sh: %s: Permission denied\\n' \"$1\" >&2; exit 1; }\n" ++
+            "for p in \"$d\"/* \"$d\"/.*; do\n" ++
+            "  b=${p##*/}\n" ++
+            "  case \"$b\" in .|..) continue;; esac\n" ++
+            "  [ -e \"$p\" ] || [ -L \"$p\" ] || continue\n" ++
+            "  if [ -L \"$p\" ]; then t=l; s=\"\"\n" ++
+            "  elif [ -d \"$p\" ]; then t=d; s=\"\"\n" ++
+            "  elif [ -f \"$p\" ]; then t=f; s=$(stat -c '%s' \"$p\" 2>/dev/null) || s=\"\"\n" ++
+            "  else t=s; s=\"\"\n" ++
+            "  fi\n" ++
+            "  printf '%s\\t%s\\t%s\\0' \"$t\" \"$s\" \"$b\"\n" ++
+            "done";
+
+        var listing = DirectoryListing{ .entries = &.{}, .arena = .init(self.client.allocator) };
+        errdefer listing.deinit();
+
+        var entries: std.ArrayList(DirectoryEntry) = .empty;
+        defer entries.deinit(self.client.allocator);
+
+        var stdout_buf: [4096]u8 = undefined;
+        var entry_writer = walk.EntryCollectorWriter.init(
+            self.client.allocator,
+            listing.arena.allocator(),
+            &entries,
+            &stdout_buf,
+            options.max_entries,
+            options.max_path_bytes,
+        );
+        defer entry_writer.deinit();
+
+        const stderr_buf = try self.client.allocator.alloc(u8, options.max_stderr_bytes);
+        defer self.client.allocator.free(stderr_buf);
+        var stderr_io_buf: [512]u8 = undefined;
+        var stderr_writer = walk.BoundedWriter.init(stderr_buf, &stderr_io_buf);
+
+        const exit_code = self.exec(
+            name_or_id,
+            .{
+                .command = &.{ "/bin/sh", "-c", script, "_", path },
+                .timeout = options.timeout,
+            },
+            .{
+                .stdout = &entry_writer.interface,
+                .stderr = &stderr_writer.interface,
+            },
+        ) catch |err| {
+            return entry_writer.collect_err orelse err;
+        };
+
+        if (exit_code != 0) {
+            return walk.mapExecError(exit_code, stderr_writer.buffered());
+        }
+        entry_writer.interface.flush() catch |err| return entry_writer.collect_err orelse err;
+        if (entry_writer.pending.items.len != 0) return error.InvalidDirectoryEntry;
+
+        listing.entries = try listing.arena.allocator().dupe(DirectoryEntry, entries.items);
+        return listing;
     }
 
     /// Lists the immediate children of an absolute container path using `find -print0` via exec.
@@ -387,7 +484,8 @@ pub const Containers = struct {
 
         const stderr_buf = try self.client.allocator.alloc(u8, options.max_stderr_bytes);
         defer self.client.allocator.free(stderr_buf);
-        var stderr_writer = std.Io.Writer.fixed(stderr_buf);
+        var stderr_io_buf: [512]u8 = undefined;
+        var stderr_writer = walk.BoundedWriter.init(stderr_buf, &stderr_io_buf);
 
         const exit_code = self.exec(
             name_or_id,
@@ -397,7 +495,7 @@ pub const Containers = struct {
             },
             .{
                 .stdout = &path_writer.interface,
-                .stderr = &stderr_writer,
+                .stderr = &stderr_writer.interface,
             },
         ) catch |err| {
             return path_writer.collect_err orelse err;
@@ -406,6 +504,8 @@ pub const Containers = struct {
         if (exit_code != 0) {
             return walk.mapFindError(stderr_writer.buffered());
         }
+        path_writer.interface.flush() catch |err| return path_writer.collect_err orelse err;
+        if (path_writer.pending.items.len != 0) return error.InvalidDirectoryEntry;
 
         listing.paths = try listing.arena.allocator().dupe([]const u8, paths.items);
         return listing;
@@ -1746,4 +1846,147 @@ test "integration: container list test" {
     std.debug.print("{any}", .{result.value});
 
     try std.testing.expect(result.value.len > 0);
+}
+
+fn dockerStdoutFrame(comptime payload: []const u8) []const u8 {
+    comptime {
+        var header: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, header[4..8], payload.len, .big);
+        return &header ++ payload;
+    }
+}
+
+test "listDirectoryExec returns typed DirectoryEntry items with sizes" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const stdout_frame = comptime dockerStdoutFrame(
+        "f\t128\tpasswd\x00d\t\tsub\x00l\t\tlink\x00s\t\tsock\x00u\t\tweird\x00",
+    );
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/exec",
+            .method = .POST,
+            .status = .created,
+            .chunks = &.{"{\"Id\":\"exec-id\"}"},
+        },
+        .{
+            .target = "/v1.55/exec/exec-id/start",
+            .method = .POST,
+            .chunks = &.{stdout_frame},
+            .request_json = "{\"Detach\":false,\"Tty\":false}",
+            .close_delimited = true,
+        },
+        .{
+            .target = "/v1.55/exec/exec-id/json",
+            .chunks = &.{"{\"Running\":false,\"ExitCode\":0}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    var listing = try client.containers().listDirectoryExec("job", "/etc", .{});
+    defer listing.deinit();
+
+    try std.testing.expectEqual(@as(usize, 5), listing.entries.len);
+    try std.testing.expectEqualStrings("passwd", listing.entries[0].name);
+    try std.testing.expectEqual(DirectoryEntry.Kind.file, listing.entries[0].kind);
+    try std.testing.expectEqual(@as(?u64, 128), listing.entries[0].size_bytes);
+
+    try std.testing.expectEqualStrings("sub", listing.entries[1].name);
+    try std.testing.expectEqual(DirectoryEntry.Kind.directory, listing.entries[1].kind);
+    try std.testing.expectEqual(@as(?u64, null), listing.entries[1].size_bytes);
+
+    try std.testing.expectEqual(DirectoryEntry.Kind.symlink, listing.entries[2].kind);
+    try std.testing.expectEqual(DirectoryEntry.Kind.special, listing.entries[3].kind);
+    try std.testing.expectEqual(DirectoryEntry.Kind.unknown, listing.entries[4].kind);
+
+    try task.await(io);
+}
+
+test "listDirectory falls back to listDirectoryExec on ResponseTooLarge and preserves error if exec unavailable" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const tar = directoryTestHeader("etc/", '5') ++
+        directoryTestHeader("etc/hosts", '0') ++ @as([1024]u8, @splat(0));
+    const stdout_frame = comptime dockerStdoutFrame("f\t64\thosts\x00d\t\tapt\x00");
+    const responses = [_]RuntimeTestResponse{
+        // Case 1: tar exceeds max_archive_bytes, exec fallback succeeds.
+        .{
+            .target = "/v1.55/containers/job/archive?path=%2Fetc",
+            .chunks = &.{&tar},
+        },
+        .{
+            .target = "/v1.55/containers/job/exec",
+            .method = .POST,
+            .status = .created,
+            .chunks = &.{"{\"Id\":\"exec-id\"}"},
+        },
+        .{
+            .target = "/v1.55/exec/exec-id/start",
+            .method = .POST,
+            .chunks = &.{stdout_frame},
+            .close_delimited = true,
+        },
+        .{
+            .target = "/v1.55/exec/exec-id/json",
+            .chunks = &.{"{\"Running\":false,\"ExitCode\":0}"},
+        },
+        // Case 2: tar exceeds max_archive_bytes, container is stopped (Conflict) -> ResponseTooLarge.
+        .{
+            .target = "/v1.55/containers/stopped/archive?path=%2Fetc",
+            .chunks = &.{&tar},
+        },
+        .{
+            .target = "/v1.55/containers/stopped/exec",
+            .method = .POST,
+            .status = .conflict,
+            .chunks = &.{"{\"message\":\"container is not running\"}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    const small_limit: ListDirectoryOptions = .{
+        .max_archive_bytes = tar.len - 1,
+        .max_entries = 16,
+    };
+
+    var listing = try containers.listDirectory("job", "/etc", small_limit);
+    defer listing.deinit();
+    try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
+    try std.testing.expectEqualStrings("hosts", listing.entries[0].name);
+    try std.testing.expectEqual(DirectoryEntry.Kind.file, listing.entries[0].kind);
+    try std.testing.expectEqual(@as(?u64, 64), listing.entries[0].size_bytes);
+    try std.testing.expectEqualStrings("apt", listing.entries[1].name);
+    try std.testing.expectEqual(DirectoryEntry.Kind.directory, listing.entries[1].kind);
+
+    try std.testing.expectError(
+        error.ResponseTooLarge,
+        containers.listDirectory("stopped", "/etc", small_limit),
+    );
+
+    try task.await(io);
 }

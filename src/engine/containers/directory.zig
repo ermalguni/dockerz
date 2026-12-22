@@ -8,7 +8,7 @@ pub const Options = struct {
 };
 
 pub const Entry = struct {
-    pub const Kind = enum { file, directory, symlink, hardlink, special };
+    pub const Kind = enum { file, directory, symlink, hardlink, special, unknown };
 
     name: []const u8,
     kind: Kind,
