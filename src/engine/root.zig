@@ -10,6 +10,18 @@ pub const discoverClientConfig = @import("discovery.zig").discoverClientConfig;
 pub const DiscoverOptions = @import("discovery.zig").DiscoverOptions;
 pub const DiscoveredClientConfig = @import("discovery.zig").DiscoveredClientConfig;
 pub const DiscoverySource = @import("discovery.zig").Source;
+pub const filters = @import("filters.zig");
+pub const FilterBuilder = filters.FilterBuilder;
+pub const auth = @import("auth.zig");
+pub const RegistryAuth = auth.Auth;
+pub const RegistryAuthEntry = auth.RegistryAuthEntry;
+pub const RegistryConfigBuilder = auth.RegistryConfigBuilder;
+pub const DockerAuthStore = auth.DockerAuthStore;
+pub const parseDockerConfigAuths = auth.parseDockerConfigAuths;
+pub const HostConfigBuilder = containers.HostConfigBuilder;
+pub const HostConfigSpec = containers.HostConfigSpec;
+pub const NetworkingConfigBuilder = containers.NetworkingConfigBuilder;
+pub const StringMapBuilder = containers.StringMapBuilder;
 
 pub const Version = @import("system/version.zig").Version;
 pub const supported_versions = @import("system/version.zig").supported_versions;
@@ -36,4 +48,7 @@ test {
     _ = @import("transport/tcp.zig");
     _ = @import("transport/unix.zig");
     _ = @import("discovery.zig");
+    _ = @import("filters.zig");
+    _ = @import("auth.zig");
+    _ = @import("containers/builders.zig");
 }

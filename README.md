@@ -283,25 +283,35 @@ Pass `.{ .name = "my-web" }` as the second argument to
 generate a name. The name is a query parameter, separate from the JSON request.
 Docker reports an occupied name as `error.Conflict`.
 
-### Network mode in the Engine API
+### Typed HostConfig, NetworkingConfig, and Filters
 
-Set `NetworkMode` in the create request's `host_config` JSON object. For example, to use the daemon host's network:
+Use `engine.HostConfigBuilder`, `engine.NetworkingConfigBuilder`, and `engine.StringMapBuilder` instead of manually assembling `std.json.Value` maps for `containers().create()`:
 
 ```zig
-var host: std.json.Value = .{ .object = .empty };
-defer host.object.deinit(allocator);
-try host.object.put(allocator, "NetworkMode", .{ .string = "host" });
+var host = try engine.HostConfigBuilder.fromSpec(allocator, .{
+    .network_mode = .host,
+    .restart_policy = .unless_stopped,
+    .port_bindings = &.{
+        .{ .container_port = 80, .host_ip = "127.0.0.1", .host_port = 8080 },
+    },
+});
+defer host.deinit();
 
 const created = try client.containers().create(.{
-    .config = .{ .Image = "alpine" },
-    .host_config = host,
-    .networking_config = null,
+    .config = .{
+        .Image = "alpine",
+        .ExposedPorts = host.exposedPorts(),
+    },
+    .host_config = host.value(),
 }, .{});
 defer created.deinit();
 ```
 
-The Engine also accepts `bridge`, `none`, a Docker network name, and
-`container:<name-or-id>`. `service:<name>` is Compose syntax only.
+`NetworkMode` also accepts `.bridge`, `.none`, `.{ .named = "my-net" }`, and `.{ .container = "donor" }` (`service:<name>` is Compose syntax only).
+
+List, search, prune, and event options accept typed `.filter` structs (such as `.{ .statuses = &.{ .running }, .labels = &.{ .{ .key = "env", .value = "prod" } } }`) alongside raw `.filters` JSON strings, or `engine.FilterBuilder` for custom keys. Do not pass both `.filter` and `.filters` on the same call.
+
+For `pull`, `push`, and `build`, construct credentials with `engine.RegistryAuth.credentials(...)`, pass `registry_config` entries to `BuildOptions`, or parse Docker CLI `"auths"` with `engine.parseDockerConfigAuths(allocator, config_json_bytes)`.
 
 ### Container logs
 

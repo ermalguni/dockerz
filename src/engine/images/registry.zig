@@ -4,18 +4,16 @@ const models = @import("../generated/models.zig");
 const Endpoints = @import("registry_endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
 const progress_stream = @import("progress.zig");
+const auth_mod = @import("../auth.zig");
+const filters = @import("../filters.zig");
 
-pub const Auth = struct {
-    username: ?[]const u8 = null,
-    password: ?[]const u8 = null,
-    serveraddress: ?[]const u8 = null,
-    identitytoken: ?[]const u8 = null,
-    registrytoken: ?[]const u8 = null,
-};
+pub const Auth = auth_mod.Auth;
+pub const RegistrySearchFilters = filters.RegistrySearchFilters;
 
 pub const SearchOptions = struct {
     limit: ?u32 = null,
     filters: ?[]const u8 = null,
+    filter: ?filters.RegistrySearchFilters = null,
 };
 
 pub const InspectOptions = struct {
@@ -66,6 +64,9 @@ pub const Registry = struct {
     scope: RequestScope,
 
     pub fn search(self: Registry, term: []const u8, options: SearchOptions) !std.json.Parsed([]const SearchResult) {
+        const resolved_filters = try filters.resolve(self.scope.client.allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(self.scope.client.allocator);
+
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
 
         defer target.deinit();
@@ -77,7 +78,7 @@ pub const Registry = struct {
             .{
                 .term = term,
                 .limit = options.limit,
-                .filters = options.filters,
+                .filters = resolved_filters.slice(),
             },
         );
 
@@ -109,7 +110,7 @@ pub const Registry = struct {
             .{},
         );
 
-        const auth = try encodeAuth(self.scope.client.allocator, options.auth);
+        const auth = try options.auth.encodeHeaderAlloc(self.scope.client.allocator);
         defer self.scope.client.allocator.free(auth);
 
         return self.scope.getJson(models.DistributionInspect, .{
@@ -182,7 +183,7 @@ pub const Registry = struct {
         timeout: std.Io.Timeout,
         progress: anytype,
     ) !void {
-        const auth = try encodeAuth(self.scope.client.allocator, auth_config);
+        const auth = try auth_config.encodeHeaderAlloc(self.scope.client.allocator);
         defer self.scope.client.allocator.free(auth);
 
         var resp = try self.scope.request(
@@ -207,23 +208,3 @@ pub const Registry = struct {
         );
     }
 };
-
-fn encodeAuth(allocator: std.mem.Allocator, auth: Auth) ![]u8 {
-    const json = try std.json.Stringify.valueAlloc(
-        allocator,
-        auth,
-        .{ .emit_null_optional_fields = false },
-    );
-    defer allocator.free(json);
-
-    const encoder = std.base64.url_safe.Encoder;
-
-    const encoded = try allocator.alloc(
-        u8,
-        encoder.calcSize(json.len),
-    );
-
-    _ = encoder.encode(encoded, json);
-
-    return encoded;
-}

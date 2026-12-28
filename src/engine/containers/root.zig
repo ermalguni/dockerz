@@ -7,6 +7,25 @@ const models = @import("../generated/models.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
 const Endpoints = @import("endpoints.zig");
 const docker_stream = @import("stream.zig");
+const filters = @import("../filters.zig");
+pub const builders = @import("builders.zig");
+
+pub const HostConfigBuilder = builders.HostConfigBuilder;
+pub const HostConfigSpec = builders.HostConfigSpec;
+pub const NetworkingConfigBuilder = builders.NetworkingConfigBuilder;
+pub const EndpointConfig = builders.EndpointConfig;
+pub const EndpointSpec = builders.EndpointSpec;
+pub const StringMapBuilder = builders.StringMapBuilder;
+pub const NetworkMode = builders.NetworkMode;
+pub const RestartPolicy = builders.RestartPolicy;
+pub const PortProtocol = builders.PortProtocol;
+pub const PortBinding = builders.PortBinding;
+pub const MountSpec = builders.MountSpec;
+pub const HostMapping = builders.HostMapping;
+pub const LogConfig = builders.LogConfig;
+pub const KeyValue = builders.KeyValue;
+pub const ContainerFilters = filters.ContainerFilters;
+pub const ContainerPruneFilters = filters.ContainerPruneFilters;
 
 pub const StreamFormat = docker_stream.Format;
 pub const StreamOutput = docker_stream.Output;
@@ -194,6 +213,7 @@ pub const ListOptions = struct {
     all: ?bool = null,
     limit: ?u32 = null,
     filters: ?[]const u8 = null,
+    filter: ?filters.ContainerFilters = null,
 };
 
 pub const CreateOptions = struct {
@@ -351,6 +371,7 @@ pub const RemoveOptions = struct {
 pub const PruneOptions = struct {
     labels: ?[]const []const u8 = null,
     exclude_labels: ?[]const []const u8 = null,
+    filter: ?filters.ContainerPruneFilters = null,
 };
 
 pub const PruneResponse = struct {
@@ -360,8 +381,8 @@ pub const PruneResponse = struct {
 
 pub const ContainerCreateRequest = struct {
     config: models.ContainerConfig,
-    host_config: ?models.HostConfig,
-    networking_config: ?models.NetworkingConfig,
+    host_config: ?models.HostConfig = null,
+    networking_config: ?models.NetworkingConfig = null,
 
     pub fn jsonStringify(self: ContainerCreateRequest, json_string: *std.json.Stringify) !void {
         try json_string.beginObject();
@@ -391,7 +412,11 @@ pub const Containers = struct {
     scope: RequestScope,
 
     pub fn list(self: Containers, options: ListOptions) !std.json.Parsed([]const models.ContainerSummary) {
-        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
+        const allocator = self.scope.client.allocator;
+        const resolved_filters = try filters.resolve(allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(allocator);
+
+        var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
 
         const writer = &target.writer;
@@ -400,7 +425,11 @@ pub const Containers = struct {
             &target.writer,
             Endpoints.List,
             .{},
-            options,
+            .{
+                .all = options.all,
+                .limit = options.limit,
+                .filters = resolved_filters.slice(),
+            },
         );
 
         return self.scope.getJson([]const models.ContainerSummary, .{
@@ -1485,22 +1514,29 @@ pub const Containers = struct {
     }
 
     pub fn prune(self: Containers, options: PruneOptions) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
-        defer target.deinit();
+        const allocator = self.scope.client.allocator;
+        if (options.filter != null and (options.labels != null or options.exclude_labels != null)) {
+            return error.ConflictingFilters;
+        }
 
-        const filters = try std.json.Stringify.valueAlloc(self.scope.client.allocator, .{
+        const resolved_filters: filters.ResolvedFilter = if (options.filter) |typed| blk: {
+            break :blk try filters.resolve(allocator, null, @as(?filters.ContainerPruneFilters, typed));
+        } else .{ .owned = try std.json.Stringify.valueAlloc(allocator, .{
             .label = options.labels,
             .@"label!" = options.exclude_labels,
         }, .{
             .emit_null_optional_fields = false,
-        });
-        defer self.scope.client.allocator.free(filters);
+        }) };
+        defer resolved_filters.deinit(allocator);
+
+        var target: std.Io.Writer.Allocating = .init(allocator);
+        defer target.deinit();
 
         try writeEndpointTarget(
             &target.writer,
             Endpoints.Prune,
             .{},
-            .{ .filters = filters },
+            .{ .filters = resolved_filters.slice() },
         );
 
         return self.scope.getJson(PruneResponse, .{
@@ -1933,6 +1969,81 @@ test "Engine network mode is serialized inside HostConfig" {
         }, .{});
         defer created.deinit();
     }
+    try task.await(io);
+}
+
+test "HostConfigBuilder, NetworkingConfigBuilder, and ContainerFilters serialize through Containers API" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    var client = try Client.init(allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/create?name=typed-web",
+            .method = .POST,
+            .status = .created,
+            .request_json = "{\"ExposedPorts\":{\"80/tcp\":{}},\"Labels\":{\"env\":\"prod\"},\"Image\":\"nginx\"," ++
+                "\"HostConfig\":{\"NetworkMode\":\"app-net\",\"RestartPolicy\":{\"Name\":\"unless-stopped\"}," ++
+                "\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"8080\"}]},\"AutoRemove\":true}," ++
+                "\"NetworkingConfig\":{\"EndpointsConfig\":{\"app-net\":{\"Aliases\":[\"web\"]}}}}",
+            .chunks = &.{"{\"Id\":\"typed-id\",\"Warnings\":[]}"},
+        },
+        .{
+            .target = "/v1.55/containers/json?all=true&filters=%7B%22status%22%3A%5B%22running%22%5D%2C%22label%22%3A%5B%22env%3Dprod%22%5D%7D",
+            .method = .GET,
+            .status = .ok,
+            .chunks = &.{"[]"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    var labels = try StringMapBuilder.fromSlice(allocator, &.{.{ .key = "env", .value = "prod" }});
+    defer labels.deinit();
+
+    var host = try HostConfigBuilder.fromSpec(allocator, .{
+        .network_mode = .{ .named = "app-net" },
+        .restart_policy = .unless_stopped,
+        .auto_remove = true,
+        .port_bindings = &.{.{ .container_port = 80, .host_ip = "127.0.0.1", .host_port = 8080 }},
+    });
+    defer host.deinit();
+
+    var net = try NetworkingConfigBuilder.fromSpec(allocator, &.{
+        .{ .network = "app-net", .config = .{ .aliases = &.{"web"} } },
+    });
+    defer net.deinit();
+
+    const created = try client.containers().create(.{
+        .config = .{
+            .Image = "nginx",
+            .ExposedPorts = host.exposedPorts(),
+            .Labels = labels.value(),
+        },
+        .host_config = host.value(),
+        .networking_config = net.value(),
+    }, .{ .name = "typed-web" });
+    defer created.deinit();
+    try std.testing.expectEqualStrings("typed-id", created.value.Id);
+
+    const listed = try client.containers().list(.{
+        .all = true,
+        .filter = .{
+            .statuses = &.{.running},
+            .labels = &.{.{ .key = "env", .value = "prod" }},
+        },
+    });
+    defer listed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), listed.value.len);
     try task.await(io);
 }
 

@@ -3,11 +3,16 @@ pub const Client = @import("../client.zig").Client;
 const RequestScope = @import("../client.zig").RequestScope;
 const Endpoints = @import("local_endpoints.zig");
 const models = @import("../generated/models.zig");
+const filters = @import("../filters.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
+
+pub const ImageFilters = filters.ImageFilters;
+pub const ImagePruneFilters = filters.ImagePruneFilters;
 
 pub const ListOptions = struct {
     all: ?bool = null,
     filters: ?[]const u8 = null,
+    filter: ?filters.ImageFilters = null,
     shared_size: ?bool = null,
     digests: ?bool = null,
     manifests: ?bool = null,
@@ -31,6 +36,7 @@ pub const RemoveOptions = struct {
 
 pub const PruneOptions = struct {
     filters: ?[]const u8 = null,
+    filter: ?filters.ImagePruneFilters = null,
 };
 
 pub const PruneResponse = struct {
@@ -66,6 +72,9 @@ pub const Local = struct {
             return error.IdentityRequiresManifests;
         }
 
+        const resolved_filters = try filters.resolve(self.scope.client.allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(self.scope.client.allocator);
+
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
@@ -73,7 +82,14 @@ pub const Local = struct {
             &target.writer,
             Endpoints.List,
             .{},
-            options,
+            .{
+                .all = options.all,
+                .filters = resolved_filters.slice(),
+                .shared_size = options.shared_size,
+                .digests = options.digests,
+                .manifests = options.manifests,
+                .identity = options.identity,
+            },
         );
 
         return self.scope.getJson(
@@ -208,6 +224,9 @@ pub const Local = struct {
         self: Local,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
+        const resolved_filters = try filters.resolve(self.scope.client.allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(self.scope.client.allocator);
+
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
@@ -215,7 +234,7 @@ pub const Local = struct {
             &target.writer,
             Endpoints.Prune,
             .{},
-            options,
+            .{ .filters = resolved_filters.slice() },
         );
 
         return self.scope.getJson(PruneResponse, .{

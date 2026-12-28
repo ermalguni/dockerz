@@ -2,10 +2,15 @@ const std = @import("std");
 const RequestScope = @import("../client.zig").RequestScope;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("endpoints.zig");
+const filters = @import("../filters.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
+
+pub const NetworkFilters = filters.NetworkFilters;
+pub const NetworkPruneFilters = filters.NetworkPruneFilters;
 
 pub const ListOptions = struct {
     filters: ?[]const u8 = null,
+    filter: ?filters.NetworkFilters = null,
 };
 
 pub const GetOptions = struct {
@@ -23,6 +28,7 @@ pub const DisconnectOptions = struct {
 
 pub const PruneOptions = struct {
     filters: ?[]const u8 = null,
+    filter: ?filters.NetworkPruneFilters = null,
 };
 
 pub const CreateRequest = struct {
@@ -82,6 +88,9 @@ pub const Networks = struct {
         self: Networks,
         options: ListOptions,
     ) !std.json.Parsed([]const models.Network) {
+        const resolved_filters = try filters.resolve(self.scope.client.allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(self.scope.client.allocator);
+
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
@@ -89,7 +98,7 @@ pub const Networks = struct {
             &target.writer,
             Endpoints.List,
             .{},
-            options,
+            .{ .filters = resolved_filters.slice() },
         );
 
         return self.scope.getJson([]const models.Network, .{
@@ -271,6 +280,9 @@ pub const Networks = struct {
         self: Networks,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
+        const resolved_filters = try filters.resolve(self.scope.client.allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(self.scope.client.allocator);
+
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
@@ -278,7 +290,7 @@ pub const Networks = struct {
             &target.writer,
             Endpoints.Prune,
             .{},
-            options,
+            .{ .filters = resolved_filters.slice() },
         );
 
         return self.scope.getJson(PruneResponse, .{

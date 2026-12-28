@@ -2,6 +2,7 @@ const std = @import("std");
 const RequestScope = @import("../client.zig").RequestScope;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("endpoints.zig");
+const filters = @import("../filters.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
 
 const version_types = @import("version.zig");
@@ -15,18 +16,14 @@ pub const PingError = error{
     InvalidPingResponse,
 };
 
-pub const AuthRequest = struct {
-    username: ?[]const u8 = null,
-    password: ?[]const u8 = null,
-    serveraddress: ?[]const u8 = null,
-    identitytoken: ?[]const u8 = null,
-    registrytoken: ?[]const u8 = null,
-};
+pub const AuthRequest = @import("../auth.zig").Auth;
+pub const EventFilters = filters.EventFilters;
 
 pub const EventsOptions = struct {
     since: ?[]const u8 = null,
     until: ?[]const u8 = null,
     filters: ?[]const u8 = null,
+    filter: ?filters.EventFilters = null,
     timeout: std.Io.Timeout = .none,
 };
 
@@ -195,6 +192,9 @@ pub const System = struct {
         options: EventsOptions,
         handler: anytype,
     ) !void {
+        const resolved_filters = try filters.resolve(self.scope.client.allocator, options.filters, options.filter);
+        defer resolved_filters.deinit(self.scope.client.allocator);
+
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
@@ -202,7 +202,11 @@ pub const System = struct {
             &target.writer,
             Endpoints.Events,
             .{},
-            options,
+            .{
+                .since = options.since,
+                .until = options.until,
+                .filters = resolved_filters.slice(),
+            },
         );
 
         var response = try self.scope.request(.{
