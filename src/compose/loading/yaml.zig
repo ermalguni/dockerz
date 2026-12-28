@@ -12,11 +12,14 @@ const Scope = enum {
     attachment,
     entries,
     entry,
+    deploy,
+    deploy_resources,
+    ulimits,
     plain,
 
     fn extensions(self: Scope) bool {
         return switch (self) {
-            .project, .service, .resource, .attachment, .entry => true,
+            .project, .service, .resource, .attachment, .entry, .deploy, .deploy_resources => true,
             else => false,
         };
     }
@@ -34,9 +37,17 @@ const Scope = enum {
                 .entries
             else if (std.mem.eql(u8, key, "healthcheck"))
                 .entry
+            else if (std.mem.eql(u8, key, "deploy"))
+                .deploy
+            else if (std.mem.eql(u8, key, "ulimits"))
+                .ulimits
             else
                 .plain,
             .attachments => .attachment,
+            .deploy => if (std.mem.eql(u8, key, "resources")) .deploy_resources else .plain,
+            .deploy_resources => if (std.mem.eql(u8, key, "limits") or
+                std.mem.eql(u8, key, "reservations")) .entry else .plain,
+            .ulimits => .entry,
             else => .plain,
         };
     }
@@ -155,6 +166,61 @@ pub fn parseStrings(
     }
 
     return result;
+}
+
+pub fn parseDuration(text: []const u8) !i64 {
+    var remaining = if (std.mem.startsWith(u8, text, "+")) text[1..] else text;
+    if (std.mem.eql(u8, remaining, "0")) return 0;
+    if (remaining.len == 0) return error.InvalidDuration;
+
+    var nanoseconds: i64 = 0;
+    while (remaining.len != 0) {
+        const whole = takeDigits(&remaining);
+        const fraction = if (std.mem.startsWith(u8, remaining, ".")) digits: {
+            remaining = remaining[1..];
+            break :digits takeDigits(&remaining);
+        } else "";
+        if (whole.len == 0 and fraction.len == 0) return error.InvalidDuration;
+
+        const end = std.mem.indexOfAny(u8, remaining, "0123456789.") orelse remaining.len;
+        const unit = durationUnit(remaining[0..end]) orelse return error.InvalidDuration;
+        remaining = remaining[end..];
+
+        const amount = if (whole.len == 0) 0 else try std.fmt.parseInt(i64, whole, 10);
+        const scaled = try std.math.mul(i64, amount, unit);
+        // Accumulate fractional nanoseconds without floating-point rounding.
+        var tail: i64 = 0;
+        var index = fraction.len;
+        while (index != 0) {
+            index -= 1;
+            tail = @divTrunc(tail + @as(i64, fraction[index] - '0') * unit, 10);
+        }
+        nanoseconds = try std.math.add(i64, nanoseconds, scaled);
+        nanoseconds = try std.math.add(i64, nanoseconds, tail);
+    }
+    return nanoseconds;
+}
+
+fn takeDigits(remaining: *[]const u8) []const u8 {
+    const text = remaining.*;
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) : (end += 1) {}
+    remaining.* = text[end..];
+    return text[0..end];
+}
+
+fn durationUnit(text: []const u8) ?i64 {
+    const units = .{
+        .{ "ns", 1 },                  .{ "us", std.time.ns_per_us },
+        .{ "µs", std.time.ns_per_us },
+        .{ "μs", std.time.ns_per_us },
+        .{ "ms", std.time.ns_per_ms }, .{ "s", std.time.ns_per_s },
+        .{ "m", std.time.ns_per_min }, .{ "h", std.time.ns_per_hour },
+    };
+    inline for (units) |unit| {
+        if (std.mem.eql(u8, text, unit[0])) return unit[1];
+    }
+    return null;
 }
 
 pub fn checkFields(

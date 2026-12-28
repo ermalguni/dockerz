@@ -173,6 +173,8 @@ pub const Build = struct {
     }
 };
 
+const runtime_model = @import("runtime.zig");
+
 pub const Service = struct {
     name: []const u8,
     image: ?[]const u8 = null,
@@ -187,6 +189,7 @@ pub const Service = struct {
     mounts: []const Mount = &.{},
     healthcheck: ?Healthcheck = null,
     depends_on: []const Dependency = &.{},
+    runtime: runtime_model.Runtime = .{},
 };
 
 pub const ManagedNetwork = struct {
@@ -296,6 +299,7 @@ pub const Project = struct {
             }
 
             if (service.healthcheck) |healthcheck| try healthcheck.validate();
+            try service.runtime.validate();
 
             for (service.environment, 0..) |env, i| {
                 if (env.name.len == 0 or
@@ -340,6 +344,14 @@ pub const Project = struct {
                     .host, .service, .container => {
                         if (service.ports.len != 0) return error.ConflictingNetworkModePorts;
                     },
+                }
+                if (mode == .service or mode == .container) {
+                    const runtime = service.runtime;
+                    const hostname: []const u8 = runtime.hostname orelse "";
+                    const domainname: []const u8 = runtime.domainname orelse "";
+                    if (hostname.len != 0 or domainname.len != 0 or runtime.dns.len != 0 or
+                        runtime.extra_hosts.len != 0 or runtime.expose.len != 0)
+                        return error.ConflictingNetworkModeRuntime;
                 }
                 switch (mode) {
                     .service => |name| if (!isValidName(name)) return error.InvalidNetworkMode,
@@ -397,7 +409,7 @@ fn matchesContainerName(project: []const u8, service: Service, name: []const u8)
 fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usize {
     var edge_capacity: usize = 0;
     for (services) |service| {
-        edge_capacity += service.depends_on.len;
+        edge_capacity += service.depends_on.len + service.runtime.links.len;
         if (service.network_mode) |mode| {
             if (mode == .service) edge_capacity += 1;
         }
@@ -452,6 +464,19 @@ fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usiz
             node.addEdge(edges, &edge_index, dependent);
             nodes[dependent].remaining += 1;
         }
+        for (service.runtime.links) |link| {
+            if (!isValidName(link.service) or !isValidName(link.alias))
+                return error.InvalidServiceLink;
+            const dependency = by_name.get(link.service) orelse return error.UnknownServiceLink;
+            if (dependency == dependent) return error.SelfServiceDependency;
+            if (!(linksShareNetwork(service, &services[dependency])))
+                return error.ServiceLinkWithoutCommonNetwork;
+            const node = &nodes[dependency];
+            if (node.seen_from != dependent) {
+                node.addEdge(edges, &edge_index, dependent);
+                nodes[dependent].remaining += 1;
+            }
+        }
         if (service.network_mode) |mode| {
             if (mode == .service) {
                 const dependency = by_name.get(mode.service) orelse
@@ -492,6 +517,19 @@ fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usiz
 
     if (ready_count != services.len) return error.ServiceDependencyCycle;
     return order;
+}
+
+fn linksShareNetwork(source: *const Service, target: *const Service) bool {
+    if (source.network_mode) |mode| {
+        return mode == .bridge and
+            (if (target.network_mode) |other| other == .bridge else false);
+    }
+    for (source.networks) |left| {
+        for (target.networks) |right| {
+            if (left.network_index == right.network_index) return true;
+        }
+    }
+    return false;
 }
 
 pub const LoadedProject = struct {

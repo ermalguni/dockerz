@@ -59,6 +59,10 @@ const Response = struct {
     method: std.http.Method = .GET,
     status: std.http.Status = .ok,
     create: ?CreateCheck = null,
+    runtime_create: ?struct {
+        expected_json: []const u8,
+        hash: ?*[67]u8 = null,
+    } = null,
     volume: ?VolumeCheck = null,
     build_files: ?[]const BuildFile = null,
     delay: ?std.Io.Duration = null,
@@ -154,6 +158,28 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
                 @memcpy(capture, label);
             }
         }
+        if (response.runtime_create) |check| {
+            const allocator = std.testing.allocator;
+            var buffer: [4096]u8 = undefined;
+            const body = try request.readerExpectContinue(&buffer);
+            const bytes = try body.allocRemaining(allocator, .limited(buffer.len));
+            defer allocator.free(bytes);
+            const actual = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+            defer actual.deinit();
+            const wanted = try std.json.parseFromSlice(
+                std.json.Value,
+                allocator,
+                check.expected_json,
+                .{},
+            );
+            defer wanted.deinit();
+            try expectJsonFields(wanted.value, actual.value);
+            if (check.hash) |capture| {
+                const hash = actual.value.object.get("Labels").?.object.get("com.dockerz.config-hash").?.string;
+                try std.testing.expectEqual(capture.len, hash.len);
+                @memcpy(capture, hash);
+            }
+        }
         if (response.volume) |check| {
             var buffer: [1024]u8 = undefined;
             const body = try request.readerExpectContinue(&buffer);
@@ -180,6 +206,30 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             try std.testing.expectEqualStrings(check.hash, parsed.value.Labels.@"com.dockerz.config-hash");
         }
         try request.respond(response.body, .{ .status = response.status, .keep_alive = false });
+    }
+}
+
+fn expectJsonFields(expected: std.json.Value, actual: std.json.Value) anyerror!void {
+    switch (expected) {
+        .object => |map| {
+            try std.testing.expect(actual == .object);
+            for (map.keys(), map.values()) |key, value| {
+                if (value == .null) {
+                    try std.testing.expect(actual.object.get(key) == null);
+                    continue;
+                }
+                try expectJsonFields(value, actual.object.get(key) orelse {
+                    std.debug.print("Missing Docker create field: {s}\n", .{key});
+                    return error.TestUnexpectedResult;
+                });
+            }
+        },
+        .array => |array| {
+            try std.testing.expect(actual == .array);
+            try std.testing.expectEqual(array.items.len, actual.array.items.len);
+            for (array.items, actual.array.items) |wanted, got| try expectJsonFields(wanted, got);
+        },
+        else => try std.testing.expectEqualDeep(expected, actual),
     }
 }
 
@@ -1643,6 +1693,265 @@ fn inspectJob(a: std.mem.Allocator, label: []const u8, wire: ?WirePolicy) ![]con
             .Aliases = .{"job"},
         } } },
     }, .{ .emit_null_optional_fields = false });
+}
+
+const runtime_source =
+    \\name: demo
+    \\services:
+    \\  job:
+    \\    image: alpine
+    \\    entrypoint: '/bin/tool --flag "two words"'
+    \\    command: [run]
+    \\    working_dir: /work
+    \\    user: "1000:1001"
+    \\    hostname: task
+    \\    domainname: example.test
+    \\    tty: true
+    \\    stdin_open: true
+    \\    stop_signal: SIGQUIT
+    \\    stop_grace_period: 1m2.5s
+    \\    init: false
+    \\    labels:
+    \\      team: ops
+    \\      role: worker
+    \\    extra_hosts:
+    \\      - "v6=[::1]"
+    \\      - "local:host-gateway"
+    \\    dns: [1.1.1.1, 8.8.8.8]
+    \\    expose: [65534-65535/udp, 80, 90/sctp, 80/tcp]
+    \\    ports:
+    \\      - "8080:80"
+    \\    deploy:
+    \\      resources:
+    \\        limits:
+    \\          cpus: "1.25"
+    \\          memory: 1.5GiB
+    \\          pids: 32
+    \\        reservations:
+    \\          memory: 256m
+    \\    shm_size: 128MB
+    \\    privileged: false
+    \\    cap_add: [NET_BIND_SERVICE]
+    \\    cap_drop: [ALL]
+    \\    read_only: true
+    \\    sysctls:
+    \\      - net.ipv4.ip_unprivileged_port_start=80
+    \\    ulimits:
+    \\      nofile:
+    \\        soft: 1024
+    \\        hard: 2048
+    \\      core: -1
+    \\networks:
+    \\  default:
+    \\    name: shared
+    \\    external: true
+;
+
+test "Compose service runtime writes Docker config, reuses equivalent input and rejects drift" {
+    const allocator = std.testing.allocator;
+    var loaded = try @import("../loading/root.zig").load(allocator, runtime_source, .{});
+    defer loaded.deinit();
+    var hash: [67]u8 = undefined;
+    var create = dependencyCreate("job");
+    create.runtime_create = .{
+        .hash = &hash,
+        .expected_json =
+        \\{
+        \\  "Image": "image-1", "Entrypoint": ["/bin/tool","--flag","two words"], "Cmd":["run"],
+        \\  "WorkingDir":"/work","User":"1000:1001","Hostname":"task","Domainname":"example.test",
+        \\  "Tty":true, "OpenStdin":true, "StopSignal":"SIGQUIT","StopTimeout":62,
+        \\  "Labels":{"role":"worker","team":"ops","io.dockerz.managed":"true"},
+        \\  "ExposedPorts":{"80/tcp":{},"65534/udp":{},"65535/udp":{},"90/sctp":{}},
+        \\  "HostConfig":{
+        \\    "NetworkMode":"shared","PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8080"}],
+        \\      "65534/udp":null,"65535/udp":null,"90/sctp":null},
+        \\    "Init":false,"Privileged":false,"ReadonlyRootfs":true,
+        \\    "ExtraHosts":["v6:::1","local:host-gateway"],"Dns":["1.1.1.1","8.8.8.8"],
+        \\    "ShmSize":134217728,"NanoCpus":1250000000,"Memory":1610612736,
+        \\    "MemoryReservation":268435456,"PidsLimit":32,
+        \\    "CapAdd":["NET_BIND_SERVICE"],"CapDrop":["ALL"],
+        \\    "Sysctls":{"net.ipv4.ip_unprivileged_port_start":"80"},
+        \\    "Ulimits":[{"Name":"core","Soft":-1,"Hard":-1},{"Name":"nofile","Soft":1024,"Hard":2048}]
+        \\  }
+        \\}
+        ,
+    };
+    const absent: Response = .{ .target = container_inspect, .status = .not_found };
+    try run(.up, loaded.value, .{}, &(preflight ++ [_]Response{ absent, create, start }), .{});
+
+    const body = try inspectJob(allocator, &hash, null);
+    defer allocator.free(body);
+    const inspect: Response = .{ .target = container_inspect, .body = body };
+    var services = [1]model.Service{loaded.value.services[0]};
+    const project: model.Project = .{
+        .name = "demo",
+        .networks = loaded.value.networks,
+        .services = &services,
+    };
+    services[0].runtime.labels = &.{
+        .{ .name = "role", .value = "worker" },
+        .{ .name = "team", .value = "ops" },
+    };
+    services[0].runtime.expose = &.{
+        .{ .first = 90, .last = 90, .protocol = .sctp },
+        .{ .first = 80, .last = 80 },
+        .{ .first = 65535, .last = 65535, .protocol = .udp },
+        .{ .first = 65534, .last = 65534, .protocol = .udp },
+    };
+    try run(.up, project, .{}, &(preflight ++ [_]Response{ inspect, start }), .{});
+    services[0].runtime.read_only = false;
+    try run(.up, project, .{}, &(preflight ++ [_]Response{inspect}), .{
+        .failure = error.ConfigurationChanged,
+    });
+
+    try run(.up, project, .{ .labels = .{ .managed = "team" } }, &.{}, .{
+        .failure = error.ReservedServiceLabel,
+    });
+}
+
+test "Compose service runtime links use the target container name and order create and teardown" {
+    const source =
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    image: alpine
+        \\    links: ["db:data"]
+        \\    entrypoint: []
+        \\    command: [sleep, "60"]
+        \\    stop_grace_period: 0s
+        \\  db:
+        \\    image: alpine
+        \\    container_name: custom-db
+        \\    entrypoint: null
+        \\networks:
+        \\  default:
+        \\    name: shared
+        \\    external: true
+    ;
+    var loaded = try @import("../loading/root.zig").load(std.testing.allocator, source, .{});
+    defer loaded.deinit();
+    var receiver = dependencyCreate("job");
+    receiver.runtime_create = .{ .expected_json =
+        \\{"Entrypoint":[""],"Cmd":["sleep","60"],"StopTimeout":0,
+        \\ "HostConfig":{"Links":["custom-db:data"]},
+        \\ "NetworkingConfig":{"EndpointsConfig":{"shared":{"Links":["custom-db:data"]}}}}
+    };
+    var donor = dependencyCreate("db");
+    donor.target = "/v1.55/containers/create?name=custom-db";
+    donor.runtime_create = .{ .expected_json = "{\"Entrypoint\":null,\"StopTimeout\":null}" };
+    try run(.up, loaded.value, .{}, &(preflight ++ [_]Response{
+        .{ .target = "/v1.55/containers/custom-db/json", .status = .not_found },
+        .{ .target = container_inspect, .status = .not_found },
+        donor,
+        receiver,
+        dependencyStart("db-1", .no_content),
+        start,
+    }), .{});
+
+    var inventory = down_preflight;
+    inventory[0].body =
+        \\[{"Id":"db-1","Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"db"}},
+        \\ {"Id":"job-1","Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"job"}}]
+    ;
+    try run(.down_project, loaded.value, .{}, &(inventory ++
+        dependencyCleanup("job-1") ++ dependencyCleanup("db-1")), .{});
+}
+
+test "Compose service runtime integration resolves a scoped link and applies process settings" {
+    if (!@import("test_options").docker_integration) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const image = std.testing.environ.getAlloc(allocator, "DOCKERZ_TEST_IMAGE") catch |err|
+        switch (err) {
+            error.EnvironmentVariableMissing => return error.SkipZigTest,
+            else => return err,
+        };
+    defer allocator.free(image);
+    var client = try Client.init(allocator, io, .{});
+    defer client.deinit();
+    try client.connect();
+    const local_image = try client.images().local().get(image, .{});
+    local_image.deinit();
+
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const name = try allocator.print("dockerz-runtime-{x}", .{std.mem.readInt(u64, &nonce, .little)});
+    defer allocator.free(name);
+    var loaded = try @import("../loading/root.zig").load(allocator,
+        \\services:
+        \\  job:
+        \\    image: "$IMAGE"
+        \\    entrypoint: [/bin/sleep]
+        \\    command: ["60"]
+        \\    user: "65534:65534"
+        \\    working_dir: /tmp
+        \\    hostname: worker
+        \\    extra_hosts:
+        \\      fixture.test: 192.0.2.10
+        \\    labels: [test.role=worker]
+        \\    links: ["db:runtime-db"]
+        \\    init: true
+        \\    stop_signal: SIGTERM
+        \\    stop_grace_period: 1s
+        \\  db:
+        \\    image: "$IMAGE"
+        \\    entrypoint: [/bin/sleep]
+        \\    command: ["60"]
+        \\    stop_grace_period: 1s
+    , .{ .name = name, .interpolation = .{ .variables = &.{.{ .name = "IMAGE", .value = image }} } });
+    defer loaded.deinit();
+    const executor: Executor = .{ .client = &client };
+    defer {
+        var down_report = executor.downProject(loaded.value, .{});
+        defer down_report.deinit();
+        if (down_report.failure) |err| std.log.err("Runtime project cleanup failed: {s}", .{@errorName(err)});
+    }
+
+    var report = executor.up(loaded.value, .{});
+    defer report.deinit();
+    if (report.failure) |err| return err;
+    try std.testing.expectEqual(2, report.created_containers.items.len);
+    const id = report.created_containers.items[1].value.Id;
+    const status = try client.containers().get(id);
+    defer status.deinit();
+    const config = status.value.Config orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("worker", config.Hostname.?);
+    try std.testing.expectEqualStrings("/tmp", config.WorkingDir.?);
+    try std.testing.expectEqualStrings("65534:65534", config.User.?);
+    try std.testing.expectEqualStrings("SIGTERM", config.StopSignal.?);
+    try std.testing.expectEqual(@as(?i64, 1), config.StopTimeout);
+    try std.testing.expectEqualStrings("worker", config.Labels.?.object.get("test.role").?.string);
+    const command =
+        "getent hosts runtime-db && grep -q '192\\.0\\.2\\.10.*fixture\\.test' /etc/hosts";
+    const code = try client.containers().exec(id, .{ .command = &.{ "/bin/sh", "-ec", command } }, .{});
+    try std.testing.expectEqual(0, code);
+}
+
+test "Compose service runtime rejects invalid values before daemon access" {
+    const allocator = std.testing.allocator;
+    const load = @import("../loading/root.zig").load;
+    const prefix = "name: demo\nservices:\n  job:\n    image: alpine\n";
+    for ([_]struct { suffix: []const u8, err: anyerror }{
+        .{ .suffix = "    stop_grace_period: -1s\n", .err = error.InvalidStopGracePeriod },
+        .{ .suffix = "    stop_grace_period: 2147483648s\n", .err = error.InvalidStopGracePeriod },
+        .{ .suffix = "    shm_size: 9223372036854775808K\n", .err = error.InvalidByteSize },
+        .{ .suffix = "    dns: invalid\n", .err = error.InvalidDnsServer },
+        .{ .suffix = "    extra_hosts: [host=invalid]\n", .err = error.InvalidExtraHost },
+        .{ .suffix = "    expose: [90-80]\n", .err = error.InvalidExposedPort },
+        .{ .suffix = "    ulimits:\n      nofile:\n        soft: 9\n        hard: 8\n", .err = error.InvalidUlimit },
+        .{ .suffix = "    labels: [com.docker.compose.service=other]\n", .err = error.ReservedServiceLabel },
+        .{ .suffix = "    links: [missing]\n", .err = error.UnknownServiceLink },
+        .{ .suffix = "    links: [job]\n", .err = error.SelfServiceDependency },
+        .{ .suffix = "    links: [db]\n  db:\n    image: alpine\n    links: [job]\n", .err = error.ServiceDependencyCycle },
+        .{ .suffix = "    links: [db]\n  db:\n    image: alpine\n    network_mode: none\n", .err = error.ServiceLinkWithoutCommonNetwork },
+        .{ .suffix = "    deploy:\n      resources:\n        reservations:\n          cpus: '0.5'\n", .err = error.CpuReservationRequiresSwarm },
+        .{ .suffix = "    deploy:\n      resources:\n        limits:\n          cpus: '1e100'\n", .err = error.InvalidCpuCount },
+        .{ .suffix = "    deploy:\n      resources:\n        limits:\n          memory: 64m\n        reservations:\n          memory: 128m\n", .err = error.InvalidServiceResources },
+    }) |case| {
+        const input = try std.mem.concat(allocator, u8, &.{ prefix, case.suffix });
+        defer allocator.free(input);
+        try std.testing.expectError(case.err, load(allocator, input, .{}));
+    }
 }
 
 test "Compose restart writes Docker policy and reuses an unchanged container" {

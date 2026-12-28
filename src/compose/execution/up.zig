@@ -10,6 +10,7 @@ const configuration = @import("configuration.zig");
 const volumes = @import("volumes.zig");
 const containers = @import("../../engine/containers/root.zig");
 const readiness = @import("readiness.zig");
+const runtime_config = @import("runtime.zig");
 
 const Value = std.json.Value;
 
@@ -75,10 +76,13 @@ fn apply(
     const service_order = try project.validateAndOrderServices(client.allocator);
     defer if (service_order) |order| client.allocator.free(order);
 
+    const labels = options.labels;
+    try labels.validate();
     var by_name: std.StringHashMapUnmanaged(usize) = .empty;
     defer by_name.deinit(client.allocator);
     for (project.services, 0..) |service, index| {
         if (service_order != null) try by_name.put(client.allocator, service.name, index);
+        try runtime_config.validateLabels(service.runtime.labels, labels);
         if (service.healthcheck) |health| {
             if (health.start_interval_ns != 0) {
                 const version = client.negotiated_version orelse return error.ApiVersionNotNegotiated;
@@ -97,7 +101,6 @@ fn apply(
     const a = report.arena.allocator();
     // Resolve external donors before image pulls or project resource mutations.
     const external_modes = try resolveExternalNetworkModes(client, a, project.services);
-    const labels = options.labels;
     const missing_volumes = try volumes.prepare(client, project, labels, report);
     const network_label = labels.network;
     const hash_label = labels.hash;
@@ -209,6 +212,7 @@ fn apply(
 
         const restart = configuration.restartPolicy(service.restart);
         const healthcheck = configuration.configureHealthcheck(service.healthcheck);
+        const runtime = try runtime_config.canonical(a, service.runtime);
         const ports = try configuration.canonicalPorts(a, service.ports);
         const mounts = try configuration.configureMounts(a, service.mounts, project.volumes);
         const identity = .{
@@ -220,9 +224,18 @@ fn apply(
             env,
             attachments,
         };
-        // Keep existing hashes for attached services; hash explicit mode declarations,
-        // not daemon IDs, so reference drift is detected independently at inspect time.
-        const hash = if (healthcheck) |health|
+        // Keep existing hashes for services without runtime overrides. Hash declared
+        // links and modes, not Docker IDs, and check if their targets will be replaced.
+        const hash = if (!runtime.isEmpty())
+            try digest(a, identity ++ .{.{
+                .runtime = runtime,
+                .healthcheck = healthcheck,
+                .network_mode = service.network_mode,
+                .mounts = mounts,
+                .ports = ports,
+                .restart = restart,
+            }})
+        else if (healthcheck) |health|
             try digest(a, identity ++ .{.{
                 .healthcheck = health,
                 .network_mode = service.network_mode,
@@ -256,6 +269,7 @@ fn apply(
         }
         const exposed_ports = try configuration.configurePorts(a, ports, &host);
         if (mounts) |configured| try host.object.put(a, "Mounts", configured);
+        try runtime_config.applyHost(a, runtime, &host.object);
 
         const effective_name = try composeModel.effectiveContainerName(a, project.name, service);
         // Replacement recovery can outlive a caller-owned project.
@@ -292,6 +306,11 @@ fn apply(
             },
             .network_donor = if (network_mode == null) donor.? else null,
         };
+        try runtime_config.applyConfig(a, runtime, &plan.request.config);
+        const links_changed = if (runtime.links.len != 0)
+            try configureLinks(a, project, runtime.links, by_name, services, plan)
+        else
+            false;
 
         const backup_name = if (options.container_replacement == .on_config_change) blk: {
             const name = try a.print("{s}-dockerz-rollback", .{plan.name});
@@ -337,7 +356,7 @@ fn apply(
         else
             false;
         if (!labelIs(config.Labels, hash_label, hash) or
-            !eq(value.Image, image) or mode_changed)
+            !eq(value.Image, image) or mode_changed or links_changed)
         {
             if (options.container_replacement == .reject) return error.ConfigurationChanged;
             const state = value.State orelse return error.InvalidDaemonResponse;
@@ -505,6 +524,39 @@ fn apply(
             }
         };
     }
+}
+
+fn configureLinks(
+    a: std.mem.Allocator,
+    project: composeModel.Project,
+    links: []const @import("../runtime.zig").Link,
+    by_name: std.StringHashMapUnmanaged(usize),
+    plans: []const ServicePlan,
+    plan: *ServicePlan,
+) !bool {
+    var host_links: std.json.Array = try .initCapacity(a, links.len);
+    var changed = false;
+    for (links) |link| {
+        const index = by_name.get(link.service).?;
+        const target = plans[index];
+        changed = changed or target.action != .reuse;
+        const wire: Value = .{ .string = try a.print("{s}:{s}", .{ target.name, link.alias }) };
+        host_links.appendAssumeCapacity(wire);
+
+        // On user-defined networks Docker uses endpoint links for scoped aliases.
+        if (plan.request.networking_config) |*networking| {
+            const endpoints = &networking.EndpointsConfig.?.object;
+            for (project.services[index].networks) |attachment| {
+                const name = project.networks[attachment.network_index].engine_name;
+                const endpoint = endpoints.getPtr(name) orelse continue;
+                const entry = try endpoint.object.getOrPut(a, "Links");
+                if (!entry.found_existing) entry.value_ptr.* = .{ .array = .init(a) };
+                try entry.value_ptr.array.append(wire);
+            }
+        }
+    }
+    try plan.request.host_config.?.object.put(a, "Links", .{ .array = host_links });
+    return changed;
 }
 
 fn resolveExternalNetworkModes(

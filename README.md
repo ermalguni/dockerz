@@ -10,6 +10,7 @@ Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
 - Service: `image`, `build`, `container_name`, `command`, `environment`, `env_file`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `healthcheck`, `depends_on`.
+- Service runtime: `entrypoint`, `working_dir`, `user`, `hostname`, `domainname`, `tty`, `stdin_open`, `stop_signal`, `stop_grace_period`, `init`, `labels`, `extra_hosts`, `dns`, `expose`, `links`, `deploy.resources`, `shm_size`, `privileged`, `cap_add`, `cap_drop`, `read_only`, `sysctls`, `ulimits`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
@@ -17,6 +18,39 @@ Supported fields:
 Each service requires `image` or `build`. Managed networks currently support only the `bridge` driver. External networks reference existing Docker networks; loading does not check their existence.
 
 Commands accept string or list form. Environment entries and service networks accept mapping or list form. Services without `networks` or `network_mode` use the project's default network.
+
+### Service runtime settings
+
+`entrypoint` accepts a string split into arguments or a list of arguments. An
+omitted or `null` value inherits the image entrypoint; `[]` or `""` clears it.
+When overriding the entrypoint, specify `command` if it needs arguments from
+the image’s default command.
+
+`stop_signal` and `stop_grace_period` set Docker’s per-container stop defaults.
+Docker accepts a whole number of seconds, so `2.5s` becomes `2s`. An explicit
+signal or grace period in `ExecutionOptions.stop` overrides the stored default
+when dockerz stops the container.
+
+`labels` and `sysctls` accept maps or lists of `key=value` strings. Bare labels
+have empty values. User labels cannot use `com.docker.compose.*` or a configured
+ownership label key. `extra_hosts` accepts a map or a list of `host=IP` (or
+`host:IP`) strings, including IPv6 literals and `host-gateway`. `dns` accepts an
+IP address or a list of addresses. `expose` takes a list of container ports or
+ranges, such as `"8000-8002/udp"`; it does not publish ports on the host.
+
+`links` accepts `service` or `service:alias`. A linked service must share a
+network with its dependent. Links also order creation, startup, and teardown.
+On user-defined networks, links are scoped to the shared networks; prefer
+network aliases for new stacks.
+
+`deploy.resources.limits` supports `cpus`, `memory`, and `pids`;
+`deploy.resources.reservations` supports `memory`. Nonzero CPU reservations
+require Swarm and are rejected. Memory and `shm_size` accept bytes or binary
+unit suffixes such as `128m` and `1.5GiB`. `ulimits` accepts a single limit or a
+`soft`/`hard` pair per name; `-1` means unlimited. The daemon determines which
+limits, capabilities, and sysctls its platform supports.
+
+Changes to runtime settings use the existing container replacement policy.
 
 ### Network mode
 

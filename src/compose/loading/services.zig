@@ -4,6 +4,7 @@ const model = @import("../model.zig");
 const interpolation = @import("interpolation.zig");
 const env_file = @import("env_file.zig");
 const ports = @import("ports.zig");
+const runtime = @import("runtime.zig");
 const healthcheck = @import("healthcheck.zig");
 const volumes = @import("volumes.zig");
 
@@ -92,7 +93,7 @@ pub fn parseService(
 
     try checkFields(
         map,
-        &.{
+        &([_][]const u8{
             "image",
             "build",
             "container_name",
@@ -107,7 +108,7 @@ pub fn parseService(
             "volumes",
             "healthcheck",
             "depends_on",
-        },
+        } ++ runtime.fields),
     );
 
     const network_mode = if (map.get("network_mode")) |value_mode|
@@ -130,6 +131,7 @@ pub fn parseService(
         else
             null,
         .environment = try parseServiceEnvironment(allocator, map, options),
+        .runtime = try runtime.parse(allocator, map),
         .networks = if (network_mode == null)
             try parseNetworkAttachments(allocator, attachments, networks)
         else

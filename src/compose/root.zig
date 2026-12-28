@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const model = @import("model.zig");
+const runtime = @import("runtime.zig");
 const loading = @import("loading/root.zig");
 const dot_env = @import("dot_env.zig");
 const execution = @import("execution/root.zig");
@@ -8,6 +9,12 @@ const execution = @import("execution/root.zig");
 pub const Project = model.Project;
 pub const LoadedProject = model.LoadedProject;
 pub const Service = model.Service;
+pub const ServiceRuntime = runtime.Runtime;
+pub const ServiceSetting = runtime.Setting;
+pub const ServiceResources = runtime.Resources;
+pub const ExposedPort = runtime.ExposedPort;
+pub const ServiceLink = runtime.Link;
+pub const Ulimit = runtime.Ulimit;
 pub const Build = model.Build;
 pub const Dependency = model.Dependency;
 pub const Healthcheck = model.Healthcheck;
