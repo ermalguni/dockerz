@@ -39,6 +39,8 @@ pub const Client = struct {
     /// Requests on this client must not overlap.
     last_error: ?DockerError = null,
 
+    pub const BodyReader = dusty.FetchOptions.BodyReader;
+
     pub const RequestOptions = struct {
         target: []const u8,
         versioned: bool = true,
@@ -47,6 +49,8 @@ pub const Client = struct {
         additional_expected_status: ?dusty.Status = null,
         max_body_bytes: usize = 8 * 1024 * 1024,
         payload: ?[]const u8 = null,
+        /// Borrowed for this request. Mutually exclusive with `payload`.
+        payload_reader: ?BodyReader = null,
         content_type: ?[]const u8 = null,
         registry_auth: ?[]const u8 = null,
         stream: bool = false,
@@ -151,19 +155,45 @@ pub const Client = struct {
         return self.client.connectWebSocket(url, .{ .unix_socket_path = self.unixSocketPath() });
     }
 
+    pub const UpgradeProtocol = enum { tcp, h2c };
+
     pub fn request(self: *Client, options: RequestOptions) !dusty.ClientResponse {
+        if (options.upgrade_tcp) return self.requestUpgraded(options, .tcp, &.{});
+        return self.requestInternal(options, null, &.{});
+    }
+
+    /// Requests an HTTP 101 upgrade. The caller owns the upgraded response.
+    pub fn requestUpgraded(
+        self: *Client,
+        options: RequestOptions,
+        protocol: UpgradeProtocol,
+        headers: []const http.Header,
+    ) !dusty.ClientResponse {
+        var upgraded = options;
+        upgraded.expected_status = .switching_protocols;
+        upgraded.additional_expected_status = null;
+        return self.requestInternal(upgraded, protocol, headers);
+    }
+
+    fn requestInternal(
+        self: *Client,
+        options: RequestOptions,
+        protocol: ?UpgradeProtocol,
+        extra_headers: []const http.Header,
+    ) !dusty.ClientResponse {
         self.clearLastError();
         const url = try self.buildUrl(options.target, options.versioned);
         defer self.allocator.free(url);
 
-        var headers = try dusty.Headers.init(self.allocator, 4);
+        const base_header_count: usize = if (protocol != null) 6 else 4;
+        var headers = try dusty.Headers.init(self.allocator, base_header_count + extra_headers.len);
         defer headers.deinit(self.allocator);
 
         try headers.put("Accept-Encoding", "identity");
 
-        if (options.upgrade_tcp) {
+        if (protocol) |value| {
             try headers.put("Connection", "Upgrade");
-            try headers.put("Upgrade", "tcp");
+            try headers.put("Upgrade", @tagName(value));
         }
 
         if (options.content_type) |content_type| {
@@ -178,14 +208,25 @@ pub const Client = struct {
             try headers.put("X-Registry-Config", reg_config);
         }
 
+        for (extra_headers) |field| {
+            if (headers.get(field.name) != null and
+                (std.ascii.eqlIgnoreCase(field.name, "Connection") or
+                    std.ascii.eqlIgnoreCase(field.name, "Upgrade")))
+            {
+                return error.ConflictingUpgradeHeaders;
+            }
+            try headers.add(field.name, field.value);
+        }
+
         var response = try self.client.fetch(url, .{
             .method = options.method,
             .headers = &headers,
             .body = options.payload,
+            .body_reader = options.payload_reader,
             .max_redirects = 0,
             .decompress = false,
             .timeout = options.timeout,
-            .stream = options.stream or options.upgrade_tcp,
+            .stream = options.stream or protocol != null,
             .unix_socket_path = self.unixSocketPath(),
         });
         errdefer response.deinit();
@@ -222,10 +263,9 @@ pub const Client = struct {
             };
         }
 
-        if (options.upgrade_tcp) {
-            const upgrade = response.headers().get("Upgrade") orelse
-                return error.InvalidUpgrade;
-            if (!std.ascii.eqlIgnoreCase(upgrade, "tcp")) return error.InvalidUpgrade;
+        if (protocol) |value| {
+            const upgrade = response.headers().get("Upgrade") orelse return error.InvalidUpgrade;
+            if (!std.ascii.eqlIgnoreCase(upgrade, @tagName(value))) return error.InvalidUpgrade;
         }
 
         if (response.contentEncoding() != .identity) {
@@ -357,6 +397,39 @@ test "client ping HTTP over a tcp connection" {
 
         try server_task.await(io);
     }
+}
+
+test "streaming request body rejects conflicts, short input, and oversized input" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+
+    // These local failures must abort without waiting for a daemon response.
+    var source: std.Io.Reader = .fixed("abc");
+    var request_options: Client.RequestOptions = .{
+        .target = "/upload",
+        .versioned = false,
+        .method = .post,
+        .payload = "xyz",
+        .payload_reader = .{ .reader = &source },
+    };
+    try std.testing.expectError(error.ConflictingRequestBodies, client.request(request_options));
+    try std.testing.expectEqual('a', try source.peekByte());
+
+    request_options.payload = null;
+    request_options.payload_reader.?.content_length = 4;
+    try std.testing.expectError(error.TruncatedRequestBody, client.request(request_options));
+
+    source = .fixed("abc");
+    request_options.payload_reader.?.content_length = null;
+    request_options.payload_reader.?.max_bytes = 2;
+    try std.testing.expectError(error.RequestBodyTooLarge, client.request(request_options));
+    try std.testing.expectEqual('c', try source.peekByte());
 }
 
 test "client initialization does not require a running daemon" {

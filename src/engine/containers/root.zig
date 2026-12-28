@@ -36,9 +36,11 @@ pub const UploadArchiveOptions = struct {
 };
 
 pub const UploadArchiveReaderOptions = struct {
-    /// Maximum tar bytes to buffer before failing with `error.ArchiveTooLarge`.
-    /// Null leaves the read unbounded.
+    /// Maximum tar bytes to send before failing with `error.ArchiveTooLarge`.
+    /// An oversized chunked upload may already have sent data to the daemon.
     max_archive_bytes: ?usize = null,
+    /// Number of bytes to send. Null sends a chunked body, reading until EOF.
+    content_length: ?u64 = null,
     /// If true, unpacking fails when an existing directory would be replaced
     /// with a non-directory or vice versa.
     no_overwrite_dir_non_dir: ?bool = null,
@@ -161,6 +163,31 @@ pub const ResizeOptions = struct {
     timeout: std.Io.Timeout = .none,
 };
 
+pub const TopOptions = struct {
+    /// Null lets Docker use its default ps arguments (`-ef`).
+    ps_args: ?[]const u8 = null,
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const ChangesOptions = struct {
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const Stats = models.ContainerStatsResponse;
+
+pub const StatsOptions = struct {
+    /// Skip waiting for a second sampling cycle; previous CPU counters may be absent.
+    one_shot: bool = false,
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const StatsStreamOptions = struct {
+    /// Maximum bytes per JSON line, excluding the newline.
+    max_sample_bytes: usize = 256 * 1024,
+    /// Applies through receipt of response headers, not the streamed body.
+    timeout: std.Io.Timeout = .none,
+};
+
 pub const ListOptions = struct {
     all: ?bool = null,
     limit: ?u32 = null,
@@ -185,6 +212,14 @@ pub const ExecOptions = struct {
     /// Applies to each HTTP request; for exec start it covers only the response headers.
     timeout: std.Io.Timeout = .none,
 };
+
+pub const ExecStatus = struct {
+    running: bool,
+    /// Null while running or when the daemon has not reported an exit code.
+    exit_code: ?i64,
+};
+
+const ExecMode = enum { attached, interactive, detached };
 
 /// Owns the upgraded connection and exec ID. Do not copy. The client must outlive it.
 /// One task may read and one may write; stop both before calling deinit.
@@ -269,6 +304,34 @@ pub const RestartOptions = struct {
 
     /// HTTP deadline, independent of Docker's stop grace period.
     timeout: std.Io.Timeout = .none,
+};
+
+pub const UpdateOptions = struct {
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const ContainerUpdateRequest = struct {
+    resources: models.Resources = .{},
+    restart_policy: ?models.RestartPolicy = null,
+
+    pub fn jsonStringify(self: ContainerUpdateRequest, json_string: *std.json.Stringify) !void {
+        try json_string.beginObject();
+
+        // Docker expects resource fields at the same level as RestartPolicy.
+        inline for (comptime std.meta.fieldNames(models.Resources)) |field_name| {
+            if (@field(self.resources, field_name)) |value| {
+                try json_string.objectField(field_name);
+                try json_string.write(value);
+            }
+        }
+
+        if (self.restart_policy) |policy| {
+            try json_string.objectField("RestartPolicy");
+            try json_string.write(policy);
+        }
+
+        try json_string.endObject();
+    }
 };
 
 pub const RemoveOptions = struct {
@@ -427,11 +490,35 @@ pub const Containers = struct {
     ) !void {
         var response = try self.requestArchive(name_or_id, path, options.timeout);
         defer response.deinit();
+        try copyArchiveResponse(&response, destination, options.max_archive_bytes);
+    }
 
-        var buffer: [1]u8 = undefined;
-        var body = try response.reader(&buffer);
-        copyArchive(&body.interface, destination, options.max_archive_bytes) catch |err|
-            return if (err == error.ReadFailed) body.err orelse err else err;
+    /// Streams the container filesystem as a tar archive, excluding mounted volume contents.
+    /// The caller owns and flushes the writer. On failure it may contain partial output.
+    pub fn exportFilesystem(
+        self: Containers,
+        name_or_id: []const u8,
+        destination: *std.Io.Writer,
+        options: ArchiveOptions,
+    ) !void {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Export,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{},
+        );
+
+        var response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .stream = true,
+            .timeout = options.timeout,
+        });
+        defer response.deinit();
+        try copyArchiveResponse(&response, destination, options.max_archive_bytes);
     }
 
     /// Uploads a tar archive (uncompressed or gzip/bzip2/xz-compressed) to be
@@ -441,6 +528,17 @@ pub const Containers = struct {
         name_or_id: []const u8,
         path: []const u8,
         archive: []const u8,
+        options: UploadArchiveOptions,
+    ) !void {
+        return self.uploadArchiveBody(name_or_id, path, archive, null, options);
+    }
+
+    fn uploadArchiveBody(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        archive: ?[]const u8,
+        source: ?Client.BodyReader,
         options: UploadArchiveOptions,
     ) !void {
         if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null)
@@ -467,14 +565,15 @@ pub const Containers = struct {
             .method = .put,
             .expected_status = .ok,
             .payload = archive,
+            .payload_reader = source,
             .content_type = "application/x-tar",
             .timeout = options.timeout,
         });
         defer response.deinit();
     }
 
-    /// Reads a tar archive from `source` (bounded by `options.max_archive_bytes`)
-    /// and uploads it to be extracted into `path` inside the container.
+    /// Streams a tar archive from `source` for Docker to extract at `path`.
+    /// A failed upload may leave partially extracted files.
     pub fn uploadArchiveReader(
         self: Containers,
         name_or_id: []const u8,
@@ -482,25 +581,18 @@ pub const Containers = struct {
         source: *std.Io.Reader,
         options: UploadArchiveReaderOptions,
     ) !void {
-        if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null)
-            return error.InvalidContainerPath;
-
-        const limit: std.Io.Limit = if (options.max_archive_bytes) |max|
-            if (max == std.math.maxInt(usize)) .unlimited else .limited(max)
-        else
-            .unlimited;
-
-        const archive = source.allocRemaining(self.client.allocator, limit) catch |err| switch (err) {
-            error.StreamTooLong => return error.ArchiveTooLarge,
-            else => return err,
-        };
-        defer self.client.allocator.free(archive);
-
-        return self.uploadArchive(name_or_id, path, archive, .{
+        self.uploadArchiveBody(name_or_id, path, null, .{
+            .reader = source,
+            .content_length = options.content_length,
+            .max_bytes = options.max_archive_bytes,
+        }, .{
             .no_overwrite_dir_non_dir = options.no_overwrite_dir_non_dir,
             .copy_uid_gid = options.copy_uid_gid,
             .timeout = options.timeout,
-        });
+        }) catch |err| switch (err) {
+            error.RequestBodyTooLarge => return error.ArchiveTooLarge,
+            else => return err,
+        };
     }
 
     /// Streams only the payload of a single regular-file archive entry.
@@ -875,26 +967,10 @@ pub const Containers = struct {
     ) !ExecSession {
         var target: std.Io.Writer.Allocating = .init(self.client.allocator);
         defer target.deinit();
-        const created = try self.execCreate(&target, name_or_id, options, true);
+        const created = try self.execCreate(&target, name_or_id, options, .interactive);
         errdefer created.deinit();
 
-        const id: std.Uri.Component = .{ .raw = created.value.Id };
-        target.clearRetainingCapacity();
-        try writeEndpointTarget(
-            &target.writer,
-            Endpoints.ExecStart,
-            .{std.fmt.alt(id, .formatEscaped)},
-            .{},
-        );
-        const response = try self.client.request(.{
-            .target = target.writer.buffered(),
-            .method = .post,
-            .expected_status = .switching_protocols,
-            .content_type = "application/json",
-            .payload = "{\"Detach\":false,\"Tty\":true}",
-            .upgrade_tcp = true,
-            .timeout = options.timeout,
-        });
+        const response = try self.execStart(&target, created.value.Id, .interactive, options.timeout);
         return .{
             .client = self.client,
             .id = created,
@@ -915,26 +991,11 @@ pub const Containers = struct {
         var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
 
-        const created = try self.execCreate(&target, name_or_id, options, false);
+        const created = try self.execCreate(&target, name_or_id, options, .attached);
         defer created.deinit();
 
-        const exec_id: std.Uri.Component = .{ .raw = created.value.Id };
-        target.clearRetainingCapacity();
-        try writeEndpointTarget(
-            &target.writer,
-            Endpoints.ExecStart,
-            .{std.fmt.alt(exec_id, .formatEscaped)},
-            .{},
-        );
         {
-            var response = try self.client.request(.{
-                .target = target.writer.buffered(),
-                .method = .post,
-                .content_type = "application/json",
-                .payload = "{\"Detach\":false,\"Tty\":false}",
-                .stream = true,
-                .timeout = options.timeout,
-            });
+            var response = try self.execStart(&target, created.value.Id, .attached, options.timeout);
             defer response.deinit();
 
             // Non-TTY exec is framed even if Docker sends a raw-stream Content-Type.
@@ -944,12 +1005,61 @@ pub const Containers = struct {
         return self.execExitCode(created.value.Id, options.timeout);
     }
 
+    /// Starts a command without attaching stdin or output, then returns its exec ID.
+    /// The caller owns the parsed ID and must deinit it. Use execStatus to poll the command.
+    pub fn execDetached(
+        self: Containers,
+        name_or_id: []const u8,
+        options: ExecOptions,
+    ) !std.json.Parsed(models.IDResponse) {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+
+        const created = try self.execCreate(&target, name_or_id, options, .detached);
+        errdefer created.deinit();
+
+        var response = try self.execStart(&target, created.value.Id, .detached, options.timeout);
+        response.deinit();
+        return created;
+    }
+
+    fn execStart(
+        self: Containers,
+        target: *std.Io.Writer.Allocating,
+        exec_id: []const u8,
+        mode: ExecMode,
+        timeout: std.Io.Timeout,
+    ) !dusty.ClientResponse {
+        const id: std.Uri.Component = .{ .raw = exec_id };
+        target.clearRetainingCapacity();
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.ExecStart,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{},
+        );
+        return self.client.request(.{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .expected_status = if (mode == .interactive) .switching_protocols else .ok,
+            .content_type = "application/json",
+            .payload = switch (mode) {
+                .attached => "{\"Detach\":false,\"Tty\":false}",
+                .interactive => "{\"Detach\":false,\"Tty\":true}",
+                .detached => "{\"Detach\":true,\"Tty\":false}",
+            },
+            .stream = mode == .attached,
+            .upgrade_tcp = mode == .interactive,
+            .timeout = timeout,
+        });
+    }
+
     fn execCreate(
         self: Containers,
         target: *std.Io.Writer.Allocating,
         name_or_id: []const u8,
         options: ExecOptions,
-        interactive: bool,
+        mode: ExecMode,
     ) !std.json.Parsed(models.IDResponse) {
         const container_id: std.Uri.Component = .{ .raw = name_or_id };
         try writeEndpointTarget(
@@ -964,10 +1074,10 @@ pub const Containers = struct {
             .Env = options.environment,
             .User = options.user,
             .WorkingDir = options.working_dir,
-            .AttachStdin = interactive,
-            .AttachStdout = true,
-            .AttachStderr = true,
-            .Tty = interactive,
+            .AttachStdin = mode == .interactive,
+            .AttachStdout = mode != .detached,
+            .AttachStderr = mode != .detached,
+            .Tty = mode == .interactive,
         }, .{ .emit_null_optional_fields = false });
         defer allocator.free(payload);
         return self.client.getJson(models.IDResponse, .{
@@ -980,7 +1090,8 @@ pub const Containers = struct {
         });
     }
 
-    fn execExitCode(self: Containers, id: []const u8, timeout: std.Io.Timeout) !i64 {
+    /// Inspects an exec ID without waiting for the command to finish.
+    pub fn execStatus(self: Containers, id: []const u8, timeout: std.Io.Timeout) !ExecStatus {
         var target: std.Io.Writer.Allocating = .init(self.client.allocator);
         defer target.deinit();
         const exec_id: std.Uri.Component = .{ .raw = id };
@@ -999,8 +1110,173 @@ pub const Containers = struct {
         });
         defer inspected.deinit();
 
-        if (inspected.value.Running) return error.ExecExitCodeUnavailable;
-        return inspected.value.ExitCode orelse error.ExecExitCodeUnavailable;
+        return .{
+            .running = inspected.value.Running,
+            .exit_code = if (inspected.value.Running) null else inspected.value.ExitCode,
+        };
+    }
+
+    fn execExitCode(self: Containers, id: []const u8, timeout: std.Io.Timeout) !i64 {
+        const status = try self.execStatus(id, timeout);
+        return status.exit_code orelse error.ExecExitCodeUnavailable;
+    }
+
+    /// Lists running processes in the daemon's column order.
+    /// The caller owns the parsed result and must deinit it.
+    pub fn top(
+        self: Containers,
+        name_or_id: []const u8,
+        options: TopOptions,
+    ) !std.json.Parsed(models.ContainerTopResponse) {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Top,
+            .{std.fmt.alt(id, .formatEscaped)},
+            options,
+        );
+        return self.client.getJson(models.ContainerTopResponse, .{
+            .target = target.writer.buffered(),
+            .timeout = options.timeout,
+        });
+    }
+
+    /// Updates a container without recreating it.
+    /// The caller owns the parsed result, including any daemon warnings.
+    pub fn update(
+        self: Containers,
+        name_or_id: []const u8,
+        request: ContainerUpdateRequest,
+        options: UpdateOptions,
+    ) !std.json.Parsed(models.ContainerUpdateResponse) {
+        const allocator = self.client.allocator;
+        var target: std.Io.Writer.Allocating = .init(allocator);
+        defer target.deinit();
+
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Update,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{},
+        );
+
+        const payload = try std.json.Stringify.valueAlloc(allocator, request, .{
+            .emit_null_optional_fields = false,
+        });
+        defer allocator.free(payload);
+
+        return self.client.getJson(models.ContainerUpdateResponse, .{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .payload = payload,
+            .content_type = "application/json",
+            .timeout = options.timeout,
+        });
+    }
+
+    /// Lists paths modified (0), added (1), or deleted (2) in the writable layer.
+    /// The caller owns the parsed result and must deinit it.
+    pub fn changes(
+        self: Containers,
+        name_or_id: []const u8,
+        options: ChangesOptions,
+    ) !std.json.Parsed([]const models.FilesystemChange) {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Changes,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{},
+        );
+        return self.client.getJson([]const models.FilesystemChange, .{
+            .target = target.writer.buffered(),
+            .timeout = options.timeout,
+        });
+    }
+
+    /// Returns one sample. The caller owns the parsed result and must deinit it.
+    pub fn stats(
+        self: Containers,
+        name_or_id: []const u8,
+        options: StatsOptions,
+    ) !std.json.Parsed(Stats) {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        try writeStatsTarget(&target.writer, name_or_id, false, options.one_shot);
+        return self.client.getJson(Stats, .{
+            .target = target.writer.buffered(),
+            .timeout = options.timeout,
+        });
+    }
+
+    /// Calls handler.onStats(sample) for each sample. Return false to stop.
+    /// Sample data is borrowed until the callback returns.
+    pub fn streamStats(
+        self: Containers,
+        name_or_id: []const u8,
+        options: StatsStreamOptions,
+        handler: anytype,
+    ) !void {
+        const allocator = self.client.allocator;
+        var target: std.Io.Writer.Allocating = .init(allocator);
+        defer target.deinit();
+        try writeStatsTarget(&target.writer, name_or_id, true, null);
+
+        var response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .stream = true,
+            .timeout = options.timeout,
+        });
+        defer response.deinit();
+
+        const sample_buffer = try allocator.alloc(u8, options.max_sample_bytes);
+        defer allocator.free(sample_buffer);
+        var buffer: [8192]u8 = undefined;
+        var body = try response.reader(&buffer);
+
+        while (true) {
+            var line: std.Io.Writer = .fixed(sample_buffer);
+            const eof = eof: {
+                _ = body.interface.streamDelimiter(&line, '\n') catch |err| switch (err) {
+                    error.EndOfStream => break :eof true,
+                    error.WriteFailed => return error.StatsSampleTooLarge,
+                    error.ReadFailed => return body.err orelse err,
+                };
+                body.interface.toss(1);
+                break :eof false;
+            };
+            const bytes = std.mem.trim(u8, line.buffered(), " \t\r");
+            if (bytes.len != 0) {
+                const sample = try std.json.parseFromSlice(Stats, allocator, bytes, .{
+                    .ignore_unknown_fields = true,
+                });
+                defer sample.deinit();
+                if (!try handler.onStats(sample.value)) return;
+            }
+            if (eof) return;
+        }
+    }
+
+    fn writeStatsTarget(
+        writer: *std.Io.Writer,
+        name_or_id: []const u8,
+        stream: bool,
+        one_shot: ?bool,
+    ) !void {
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            writer,
+            Endpoints.Stats,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{ .stream = stream, .one_shot = one_shot },
+        );
     }
 
     /// The caller owns the parsed response. A nonzero StatusCode is not a Zig error.
@@ -1316,6 +1592,239 @@ test "container wait sends each condition and preserves exit status and daemon e
     }
 }
 
+test "container top preserves process columns, encodes ps args, and reports missing containers" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/top",
+            .chunks = &.{"{\"Titles\":[\"PID\",\"CMD\"],\"Processes\":null}"},
+        },
+        .{
+            .target = "/v1.55/containers/job/top?ps_args=-o%20pid%2Cargs",
+            .chunks = &.{
+                "{\"Titles\":[\"PID\",\"COMMAND\"],",
+                "\"Processes\":[[\"42\",\"sleep 30\"],[\"43\",\"sh -c 'echo ok'\"]]}",
+            },
+        },
+        .{
+            .target = "/v1.55/containers/missing/top",
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container\"}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    const empty = try containers.top("job", .{});
+    defer empty.deinit();
+    try std.testing.expectEqualStrings("CMD", empty.value.Titles.?[1]);
+    try std.testing.expectEqual(null, empty.value.Processes);
+
+    const custom = try containers.top("job", .{ .ps_args = "-o pid,args" });
+    defer custom.deinit();
+    const titles = custom.value.Titles.?;
+    try std.testing.expectEqual(2, titles.len);
+    try std.testing.expectEqualStrings("PID", titles[0]);
+    try std.testing.expectEqualStrings("COMMAND", titles[1]);
+    const processes = custom.value.Processes.?;
+    try std.testing.expectEqual(2, processes.len);
+    try std.testing.expectEqualStrings("42", processes[0][0]);
+    try std.testing.expectEqualStrings("sleep 30", processes[0][1]);
+    try std.testing.expectEqualStrings("43", processes[1][0]);
+    try std.testing.expectEqualStrings("sh -c 'echo ok'", processes[1][1]);
+
+    try std.testing.expectError(error.NotFound, containers.top("missing", .{}));
+    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try task.await(io);
+}
+
+test "container update submits partial settings and preserves daemon warnings and errors" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/update",
+            .method = .POST,
+            .request_content_type = "application/json",
+            .request_json = "{\"PidsLimit\":-1,\"CpuShares\":512,\"Memory\":268435456}",
+            .chunks = &.{"{\"Warnings\":[\"resource limit not applied\"]}"},
+        },
+        .{
+            .target = "/v1.55/containers/job/update",
+            .method = .POST,
+            .request_json = "{\"RestartPolicy\":{\"Name\":\"no\"}}",
+            .chunks = &.{"{\"Warnings\":null}"},
+        },
+        .{
+            .target = "/v1.55/containers/missing/update",
+            .method = .POST,
+            .request_json = "{\"CpuShares\":512,\"RestartPolicy\":" ++
+                "{\"MaximumRetryCount\":0,\"Name\":\"on-failure\"}}",
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container\"}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    const resources = try containers.update("job", .{
+        .resources = .{ .PidsLimit = -1, .CpuShares = 512, .Memory = 268435456 },
+    }, .{});
+    defer resources.deinit();
+    try std.testing.expectEqual(1, resources.value.Warnings.?.len);
+    try std.testing.expectEqualStrings("resource limit not applied", resources.value.Warnings.?[0]);
+
+    const policy = try containers.update("job", .{ .restart_policy = .{ .Name = "no" } }, .{});
+    defer policy.deinit();
+    try std.testing.expectEqual(null, policy.value.Warnings);
+
+    try std.testing.expectError(error.NotFound, containers.update("missing", .{
+        .resources = .{ .CpuShares = 512 },
+        .restart_policy = .{ .Name = "on-failure", .MaximumRetryCount = 0 },
+    }, .{}));
+    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try task.await(io);
+}
+
+test "container changes returns writable layer paths and preserves daemon errors" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/changes",
+            .chunks = &.{
+                "[{\"Path\":\"/etc/settings\",\"Kind\":0},",
+                "{\"Path\":\"/tmp/new file\",\"Kind\":1},",
+                "{\"Path\":\"/tmp/old\",\"Kind\":2}]",
+            },
+        },
+        .{ .target = "/v1.55/containers/clean/changes", .chunks = &.{"[]"} },
+        .{
+            .target = "/v1.55/containers/missing/changes",
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container\"}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    const result = try containers.changes("job", .{});
+    defer result.deinit();
+    const expected = [_]models.FilesystemChange{
+        .{ .Path = "/etc/settings", .Kind = 0 },
+        .{ .Path = "/tmp/new file", .Kind = 1 },
+        .{ .Path = "/tmp/old", .Kind = 2 },
+    };
+    try std.testing.expectEqualDeep(&expected, result.value);
+
+    const clean = try containers.changes("clean", .{});
+    defer clean.deinit();
+    try std.testing.expectEqual(0, clean.value.len);
+
+    try std.testing.expectError(error.NotFound, containers.changes("missing", .{}));
+    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try task.await(io);
+}
+
+test "container stats snapshots and bounded streams" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const stream_target = "/v1.55/containers/job/stats?stream=true";
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/stats?stream=false&one-shot=false",
+            .chunks = &.{"{\"memory_stats\":{\"usage\":4096},\"future\":true}"},
+        },
+        .{
+            .target = "/v1.55/containers/job/stats?stream=false&one-shot=true",
+            .chunks = &.{"{\"id\":\"job\"}"},
+        },
+        .{
+            .target = "/v1.55/containers/missing/stats?stream=false&one-shot=false",
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container\"}"},
+        },
+        .{ .target = stream_target, .chunks = &.{ "{\"id\":", "\"one\"}\r\n\n{\"id\":\"two\"}" } },
+        .{ .target = stream_target, .chunks = &.{"{\"id\":\"one\"}\ninvalid\n"} },
+        .{ .target = stream_target, .chunks = &.{"{\"id\":\"one\"}\n"} },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    const snapshot = try containers.stats("job", .{});
+    defer snapshot.deinit();
+    try std.testing.expectEqual(4096, snapshot.value.memory_stats.?.usage.?);
+    const one_shot = try containers.stats("job", .{ .one_shot = true });
+    defer one_shot.deinit();
+    try std.testing.expectEqualStrings("job", one_shot.value.id.?);
+    try std.testing.expectError(error.NotFound, containers.stats("missing", .{}));
+    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+
+    const Handler = struct {
+        count: usize = 0,
+        stop: bool = false,
+
+        pub fn onStats(self: *@This(), sample: Stats) !bool {
+            try std.testing.expect(self.count < 2);
+            const expected = [_][]const u8{ "one", "two" };
+            try std.testing.expectEqualStrings(expected[self.count], sample.id.?);
+            self.count += 1;
+            return !self.stop;
+        }
+    };
+    var handler: Handler = .{};
+    try containers.streamStats("job", .{ .max_sample_bytes = 13 }, &handler);
+    try std.testing.expectEqual(2, handler.count);
+    handler = .{ .stop = true };
+    try containers.streamStats("job", .{}, &handler);
+    try std.testing.expectEqual(1, handler.count);
+    handler = .{};
+    try std.testing.expectError(error.StatsSampleTooLarge, containers.streamStats(
+        "job",
+        .{ .max_sample_bytes = 11 },
+        &handler,
+    ));
+    try std.testing.expectEqual(0, handler.count);
+    try task.await(io);
+}
+
 const RuntimeTestResponse = struct {
     target: []const u8,
     chunks: []const []const u8,
@@ -1409,6 +1918,18 @@ test "Engine network mode is serialized inside HostConfig" {
         defer created.deinit();
     }
     try task.await(io);
+}
+
+fn copyArchiveResponse(
+    response: *dusty.ClientResponse,
+    destination: *std.Io.Writer,
+    max_archive_bytes: ?u64,
+) !void {
+    var buffer: [1]u8 = undefined;
+    var body = try response.reader(&buffer);
+    const reader = &body.interface;
+    copyArchive(reader, destination, max_archive_bytes) catch |err|
+        return if (err == error.ReadFailed) body.err orelse err else err;
 }
 
 fn copyArchive(
@@ -1667,6 +2188,67 @@ test "integration: container directory lists and opens files in a stopped contai
     try containers.readFile(id, "/etc/passwd", &writer, .{ .max_file_bytes = buffer.len });
     try std.testing.expectEqual(size, writer.buffered().len);
     try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "root:"));
+}
+
+test "container export streams tar bytes and enforces the archive limit" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const payload = "\x00\xff\n";
+    const header = archiveTestHeader('0', payload.len);
+    const padding: [509 + 1024]u8 = @splat(0);
+    const archive = header ++ payload.* ++ padding;
+    const target = "/v1.55/containers/job/export";
+    const success: RuntimeTestResponse = .{
+        .target = target,
+        .chunks = &.{ &header, payload[0..1], payload[1..], &padding },
+    };
+    const responses = [_]RuntimeTestResponse{
+        success,
+        success,
+        success,
+        .{
+            .target = "/v1.55/containers/missing/export",
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container\"}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    var bytes: [archive.len]u8 = undefined;
+    for ([_]ArchiveOptions{ .{}, .{ .max_archive_bytes = archive.len } }) |options| {
+        var output: std.Io.Writer = .fixed(&bytes);
+        try containers.exportFilesystem("job", &output, options);
+        try std.testing.expectEqualSlices(u8, &archive, output.buffered());
+    }
+
+    const limit = archive.len - 1;
+    var output: std.Io.Writer = .fixed(&bytes);
+    try std.testing.expectError(error.ResponseTooLarge, containers.exportFilesystem(
+        "job",
+        &output,
+        .{ .max_archive_bytes = limit },
+    ));
+    try std.testing.expectEqualSlices(u8, archive[0..limit], output.buffered());
+
+    output = .fixed(&bytes);
+    try std.testing.expectError(error.NotFound, containers.exportFilesystem(
+        "missing",
+        &output,
+        .{},
+    ));
+    try std.testing.expectEqual(0, output.buffered().len);
+    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try task.await(io);
 }
 
 test "container archive streams binary files and enforces limits" {
@@ -2208,6 +2790,78 @@ test "integration: container attach resizes a live TTY and exchanges WebSocket i
     }
 }
 
+test "container exec detached returns an ID before inspection and preserves start errors" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const create: RuntimeTestResponse = .{
+        .target = "/v1.55/containers/job/exec",
+        .method = .POST,
+        .status = .created,
+        .request_json = "{\"Cmd\":[\"test\",\"a b\"],\"Env\":[\"KEY=value\"],\"User\":\"1000\"," ++
+            "\"WorkingDir\":\"/tmp\",\"AttachStdin\":false,\"AttachStdout\":false," ++
+            "\"AttachStderr\":false,\"Tty\":false}",
+        .chunks = &.{"{\"Id\":\"exec-id\"}"},
+    };
+    const start: RuntimeTestResponse = .{
+        .target = "/v1.55/exec/exec-id/start",
+        .method = .POST,
+        .request_content_type = "application/json",
+        .request_json = "{\"Detach\":true,\"Tty\":false}",
+        .chunks = &.{},
+    };
+    var conflict = start;
+    conflict.status = .conflict;
+    conflict.chunks = &.{"{\"message\":\"container paused\"}"};
+
+    const responses = [_]RuntimeTestResponse{
+        create,
+        start,
+        .{
+            .target = "/v1.55/exec/exec-id/json",
+            .chunks = &.{"{\"Running\":true,\"ExitCode\":0}"},
+        },
+        .{
+            .target = "/v1.55/exec/exec-id/json",
+            .chunks = &.{"{\"Running\":false,\"ExitCode\":23}"},
+        },
+        create,
+        conflict,
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const options: ExecOptions = .{
+        .command = &.{ "test", "a b" },
+        .environment = &.{"KEY=value"},
+        .user = "1000",
+        .working_dir = "/tmp",
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
+    };
+    const containers = client.containers();
+    const started = try containers.execDetached("job", options);
+    defer started.deinit();
+    try std.testing.expectEqualStrings("exec-id", started.value.Id);
+
+    const running = try containers.execStatus(started.value.Id, options.timeout);
+    try std.testing.expect(running.running);
+    try std.testing.expectEqual(null, running.exit_code);
+    const exited = try containers.execStatus(started.value.Id, options.timeout);
+    try std.testing.expect(!exited.running);
+    try std.testing.expectEqual(@as(?i64, 23), exited.exit_code);
+
+    try std.testing.expectError(error.Conflict, containers.execDetached("job", options));
+    try std.testing.expectEqualStrings("container paused", client.last_error.?.message.?);
+    try task.await(io);
+}
+
 test "container exec separates close-delimited output and returns a nonzero exit code" {
     var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer stdout.deinit();
@@ -2659,6 +3313,7 @@ test "container uploadArchiveReader streams bounded tar input" {
     try std.testing.expectError(
         error.ArchiveTooLarge,
         containers.uploadArchiveReader("job", "/tmp", &reader, .{
+            .content_length = tar.len,
             .max_archive_bytes = tar.len - 1,
         }),
     );

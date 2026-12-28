@@ -10,6 +10,27 @@ pub const List: Endpoint = .{
     },
 };
 
+pub const Top: Endpoint = .{
+    .path = "/containers/{f}/top",
+    .query = &.{
+        .{ .field = "ps_args", .name = "ps_args", .tag = .string },
+    },
+};
+
+pub const Changes: Endpoint = .{ .path = "/containers/{f}/changes" };
+
+pub const Export: Endpoint = .{ .path = "/containers/{f}/export" };
+
+pub const Update: Endpoint = .{ .path = "/containers/{f}/update" };
+
+pub const Stats: Endpoint = .{
+    .path = "/containers/{f}/stats",
+    .query = &.{
+        .{ .field = "stream", .name = "stream", .tag = .boolean },
+        .{ .field = "one_shot", .name = "one-shot", .tag = .boolean },
+    },
+};
+
 pub const Logs: Endpoint = .{
     .path = "/containers/{f}/logs",
     .query = &.{

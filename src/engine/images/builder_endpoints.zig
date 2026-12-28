@@ -1,9 +1,12 @@
 const Endpoint = @import("../http.zig").Endpoint;
 
+pub const Session: Endpoint = .{ .path = "/session" };
+
 pub const Build: Endpoint = .{
     .path = "/build",
     .query = &.{
         .{ .field = "version", .name = "version", .tag = .string },
+        .{ .field = "session_id", .name = "session", .tag = .string },
         .{ .field = "dockerfile", .name = "dockerfile", .tag = .string },
         .{ .field = "extra_hosts", .name = "extrahosts", .tag = .string },
         .{ .field = "quiet", .name = "q", .tag = .boolean },

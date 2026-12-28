@@ -311,6 +311,61 @@ forward terminal signals automatically.
 For a live smoke test using an Alpine image already on the local daemon:
 `DOCKERZ_TEST_IMAGE=alpine:3.22 zig build test -Ddocker-integration=true -Dtest-filter='integration: container attach'`.
 
+### Container processes
+
+Use `client.containers().top(id, .{})` to list running processes. Set
+`.ps_args = "-o pid,args"` to select columns, or leave it unset to use Docker's
+default (`-ef`). `result.value.Titles` gives the column names and
+`result.value.Processes` contains rows of strings in that order. The caller
+owns the parsed result and must call `deinit()`. Windows daemons do not support
+this endpoint.
+
+### Container filesystem changes
+
+Use `client.containers().changes(id, .{})` to list paths changed in the
+container’s writable layer since creation. Each entry has a `Path` and a
+`Kind`: `0` for modified, `1` for added, and `2` for deleted. The result
+contains paths only, not file contents or changes inside mounted volumes.
+Call `deinit()` on the parsed result when done.
+
+### Updating a container
+
+Use `client.containers().update(id, request, .{})` to change resource limits
+or restart policy without recreating the container. For example:
+
+```zig
+const result = try client.containers().update(id, .{
+    .resources = .{ .Memory = 256 * 1024 * 1024 },
+    .restart_policy = .{ .Name = "unless-stopped" },
+}, .{});
+defer result.deinit();
+```
+
+Unset fields are omitted. Docker validates whether a setting can be changed
+on the target daemon. Check `result.value.Warnings` even when the call succeeds.
+
+### Container filesystem export
+
+Use `client.containers().exportFilesystem(id, writer, .{})` to stream the
+container filesystem as a tar archive. This is equivalent to `docker export`:
+it excludes mounted volume contents and does not produce an image archive.
+Set `.max_archive_bytes` to cap the download. The caller owns and flushes the
+writer; an error can leave partial output. The timeout covers response headers
+only.
+
+### Container stats
+
+Use `client.containers().stats(id, .{})` to inspect one resource-usage sample.
+The caller owns the parsed result and must call `deinit()`. Set `.one_shot = true`
+to skip waiting for a second sampling cycle; previous CPU counters may be absent.
+
+Use `client.containers().streamStats(id, .{}, handler)` for continuous monitoring.
+The handler's `onStats(sample)` returns `!bool`: return `false` to stop. Sample
+data is borrowed until the callback returns. The stream limits each JSON line to
+256 KiB by default; adjust `max_sample_bytes` if needed. The stream timeout
+covers response headers only. Stats are Docker's raw counters, and available
+fields depend on the daemon and host.
+
 ### Container exec
 
 `client.containers().exec(id, options, output)` runs `options.command` in a
@@ -320,12 +375,66 @@ entries, a user, and a working directory. It flushes stdout and stderr to the
 supplied writers as bytes arrive and discards channels without writers.
 
 A nonzero exit code is a return value. Use `execInteractive` for a new process
-with an attached TTY and stdin. Detached execution is not supported. The
-timeout applies to each HTTP request, not the command’s runtime or its output.
+with an attached TTY and stdin. The timeout applies to each HTTP request,
+not the command’s runtime or its output.
+
+Use `execDetached(id, options)` to start a command and return without waiting
+for it to finish. Detached commands have no attached stdin, stdout, stderr,
+or TTY. The caller owns the returned exec ID and must call `deinit()` on the
+parsed result. Pass `result.value.Id` to `execStatus(exec_id, timeout)` to
+check whether the command is running and read its exit code once available.
 
 To run the live logs and exec smoke tests, set `DOCKERZ_TEST_IMAGE` to an image
 already on the local daemon with `/bin/sh` and `sleep`, then run
 `zig build test -Ddocker-integration=true`. Neither test pulls an image.
+
+### Loading image archives
+
+Use `client.images().transfer().load(archive_bytes, .{}, null)` to load images
+and tags from a `docker save` archive without a registry. Use
+`loadReader(.{ .reader = reader }, .{}, null)` to stream an archive from a file
+or pipe without loading it into memory. To receive progress, pass a handler
+with `onProgress(event) !void` instead of `null`.
+Event data is borrowed until the callback returns. Docker can report an error
+inside an HTTP 200 response; `load` returns `error.ImageLoadFailed` in that case,
+even when progress callbacks are disabled.
+
+Set `.quiet = true` to suppress progress details. To load specific platforms on
+daemons that support platform selection, pass `.platforms` as JSON-encoded OCI
+platform objects, for example `"{\"os\":\"linux\",\"architecture\":\"arm64\"}"`.
+
+### BuildKit callback sessions
+
+`client.images().builder().openSession(.{ .id = id, .methods = methods })`
+opens Docker’s `/session` endpoint and upgrades it to raw HTTP/2 (`h2c`).
+Supply a unique ID and the full gRPC method paths your server implements.
+Keep the session open while calling `builder.build(context, .{
+.version = "2", .session_id = id }, progress)` on a separate Engine request.
+
+Run your gRPC server over the session’s `reader()` and `writer()` before
+starting the build. Docker acts as the gRPC client. This API provides the
+connection and method advertisement; your application supplies the gRPC
+server, health responses, and any secret, SSH, or file-sync providers. Stop
+session I/O before calling `deinit()`, and keep the Engine client alive until
+then. The session timeout covers only the upgrade handshake.
+
+This uses Docker Engine’s deprecated `/session` endpoint. It does not connect
+directly to standalone `buildkitd` or to daemons that have removed `/session`.
+
+### Streaming request bodies
+
+For raw Engine requests, set `Client.RequestOptions.payload_reader` instead of
+`payload`. Pass a `*std.Io.Reader` and optionally `content_length` for a
+fixed-length upload; otherwise the client sends HTTP chunked encoding until
+EOF. If a length is specified, the client sends exactly that many bytes and
+returns `error.TruncatedRequestBody` if the source ends early. `max_bytes`
+optionally caps a reader upload. A chunked upload that exceeds the cap may
+already have sent part of the body. Reader requests are never automatically
+retried or redirected.
+
+Image builds accept `.archive_reader` as a build context. Container
+`uploadArchiveReader` also streams directly; its `max_archive_bytes` limit
+still returns `error.ArchiveTooLarge`.
 
 ### Compose executor
 

@@ -3,6 +3,7 @@ const Client = @import("../client.zig").Client;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("registry_endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
+const progress_stream = @import("progress.zig");
 
 pub const Auth = struct {
     username: ?[]const u8 = null,
@@ -197,51 +198,13 @@ pub const Registry = struct {
         );
         defer resp.deinit();
 
-        var buffer: [8192]u8 = undefined;
-        var body = try resp.reader(&buffer);
-
-        var line: std.Io.Writer.Allocating = .init(self.client.allocator);
-        defer line.deinit();
-
-        var reached_end = false;
-
-        while (!reached_end) {
-            line.clearRetainingCapacity();
-
-            _ = body.interface.streamDelimiter(&line.writer, '\n') catch |err| switch (err) {
-                error.EndOfStream => blk: {
-                    reached_end = true;
-                    break :blk 0;
-                },
-                else => return err,
-            };
-
-            if (!reached_end) {
-                body.interface.toss(1);
-            }
-
-            const bytes = std.mem.trim(
-                u8,
-                line.writer.buffered(),
-                " \t\r",
-            );
-
-            if (bytes.len == 0) continue;
-
-            const event = try std.json.parseFromSlice(
-                ProgressEvent,
-                self.client.allocator,
-                bytes,
-                .{ .allocate = .alloc_if_needed, .ignore_unknown_fields = true },
-            );
-            defer event.deinit();
-
-            try progress.onProgress(event.value);
-
-            if (event.value.@"error" != null or event.value.errorDetail != null) {
-                return error.RegistryOperationFailed;
-            }
-        }
+        try progress_stream.consume(
+            ProgressEvent,
+            &resp,
+            self.client.allocator,
+            error.RegistryOperationFailed,
+            progress,
+        );
     }
 };
 

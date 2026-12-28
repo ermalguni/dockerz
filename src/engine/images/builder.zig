@@ -2,14 +2,22 @@ const std = @import("std");
 const Client = @import("../client.zig").Client;
 const Endpoints = @import("builder_endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
+const progress_stream = @import("progress.zig");
+const buildkit_session = @import("buildkit_session.zig");
+
+pub const BuildKitSession = buildkit_session.Session;
+pub const SessionOptions = buildkit_session.Options;
 
 pub const BuildContext = union(enum) {
     archive: []const u8,
+    archive_reader: Client.BodyReader,
     remote: []const u8,
 };
 
 pub const BuildOptions = struct {
     version: []const u8 = "1",
+    /// Optional session to use with BuildKit (`version = "2"`).
+    session_id: ?[]const u8 = null,
 
     dockerfile: ?[]const u8 = null,
     tags: []const []const u8 = &.{},
@@ -76,12 +84,22 @@ pub const BuildEvent = struct {
 pub const Builder = struct {
     client: *Client,
 
+    /// Opens a callback connection for a caller-provided HTTP/2 gRPC server.
+    pub fn openSession(self: Builder, options: SessionOptions) !BuildKitSession {
+        return buildkit_session.open(self.client, options);
+    }
+
     pub fn build(
         self: Builder,
         context: BuildContext,
         options: BuildOptions,
         progress: anytype,
     ) !void {
+        if (options.session_id) |id| {
+            if (!std.mem.eql(u8, options.version, "2")) return error.BuildKitSessionRequiresVersion2;
+            try buildkit_session.validateId(id);
+        }
+
         var target: std.Io.Writer.Allocating = .init(self.client.allocator);
 
         defer target.deinit();
@@ -93,16 +111,11 @@ pub const Builder = struct {
             options,
         );
 
-        const payload: ?[]const u8 = switch (context) {
-            .archive => |archive| archive,
-            .remote => |remote| blk: {
-                try target.writer.writeAll("&remote=");
-
-                const component: std.Uri.Component = .{ .raw = remote };
-                try component.formatEscaped(&target.writer);
-                break :blk null;
-            },
-        };
+        if (context == .remote) {
+            try target.writer.writeAll("&remote=");
+            const component: std.Uri.Component = .{ .raw = context.remote };
+            try component.formatEscaped(&target.writer);
+        }
 
         const reg_config: ?[]u8 = if (options.registry_config_json) |json|
             try encodeRegistryConfig(self.client.allocator, json)
@@ -121,8 +134,9 @@ pub const Builder = struct {
                 .versioned = true,
                 .method = .post,
                 .expected_status = .ok,
-                .payload = payload,
-                .content_type = if (payload != null)
+                .payload = if (context == .archive) context.archive else null,
+                .payload_reader = if (context == .archive_reader) context.archive_reader else null,
+                .content_type = if (context != .remote)
                     "application/x-tar"
                 else
                     null,
@@ -133,14 +147,7 @@ pub const Builder = struct {
         );
         defer resp.deinit();
 
-        var buffer: [8192]u8 = undefined;
-        var body = try resp.reader(&buffer);
-
-        try consumeBuildOutput(
-            self.client.allocator,
-            &body.interface,
-            progress,
-        );
+        try progress_stream.consume(BuildEvent, &resp, self.client.allocator, error.BuildFailed, progress);
     }
 
     pub fn prune(
@@ -185,59 +192,4 @@ fn encodeRegistryConfig(
     _ = encoder.encode(encoded, json);
 
     return encoded;
-}
-
-fn consumeBuildOutput(
-    allocator: std.mem.Allocator,
-    reader: *std.Io.Reader,
-    progress: anytype,
-) !void {
-    var line: std.Io.Writer.Allocating = .init(allocator);
-    defer line.deinit();
-
-    var reached_end = false;
-
-    while (!reached_end) {
-        line.clearRetainingCapacity();
-
-        _ = reader.streamDelimiter(
-            &line.writer,
-            '\n',
-        ) catch |err| switch (err) {
-            error.EndOfStream => blk: {
-                reached_end = true;
-                break :blk 0;
-            },
-            else => return err,
-        };
-
-        if (!reached_end) {
-            reader.toss(1);
-        }
-
-        const bytes = std.mem.trim(
-            u8,
-            line.writer.buffered(),
-            " \t\r",
-        );
-
-        if (bytes.len == 0) continue;
-
-        const event = try std.json.parseFromSlice(
-            BuildEvent,
-            allocator,
-            bytes,
-            .{
-                .allocate = .alloc_if_needed,
-                .ignore_unknown_fields = true,
-            },
-        );
-        defer event.deinit();
-
-        try progress.onProgress(event.value);
-
-        if (event.value.@"error" != null or event.value.errorDetail != null) {
-            return error.BuildFailed;
-        }
-    }
 }

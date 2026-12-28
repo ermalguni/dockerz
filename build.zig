@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         .tls = .ztls,
         .use_http2 = false,
     });
-    dockerz.addImport("dusty", dusty.module("dusty"));
+    dockerz.addImport("dusty", @import("src/dusty_upload_build.zig").configure(b, dusty));
 
     const yaml = b.dependency("zig_yaml", .{
         .target = target,
