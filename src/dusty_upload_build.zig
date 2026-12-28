@@ -1,13 +1,13 @@
 const std = @import("std");
 
-// Keep Dusty's connection pool, TLS, deadlines, and response parser. The pinned
-// release only accepts slice bodies, so patch its request writer in the build cache.
+// Keep Dusty's connection pool, TLS, deadlines, and response parser. Patch the
+// pinned release in the build cache for streaming uploads and a response hook.
 pub fn configure(b: *std.Build, dependency: *std.Build.Dependency) *std.Build.Module {
     const module = b.allocator.create(std.Build.Module) catch @panic("OOM");
     module.* = dependency.module("dusty").*;
     module.cached_graph = .{ .modules = &.{}, .names = &.{} };
     const source = patchedClient(b, dependency) catch |err|
-        std.process.fatal("cannot patch the pinned Dusty client for streaming uploads: {s}", .{@errorName(err)});
+        std.process.fatal("cannot patch the pinned Dusty client: {s}", .{@errorName(err)});
 
     const overlay = b.addWriteFiles();
     const src = overlay.addCopyDirectory(dependency.path("src"), "src", .{
@@ -46,6 +46,11 @@ const patches = [_]struct { before: []const u8, after: []const u8 }{
         \\pub const FetchOptions = struct {
         \\    pub const BodyReader = @import("dockerz_request_body.zig").Reader;
         \\    body_reader: ?BodyReader = null,
+        \\    /// Handles the response in place of default buffering, under the fetch deadline.
+        \\    response_handler: ?struct {
+        \\        context: *const anyopaque,
+        \\        run: *const fn (*const anyopaque, *ClientResponse) anyerror!void,
+        \\    } = null,
         \\
         ,
     },
@@ -62,6 +67,21 @@ const patches = [_]struct { before: []const u8, after: []const u8 }{
         \\        }
         \\        const max_redirects = if (options.body_reader != null) 0 else
         \\            options.max_redirects orelse self.config.max_redirects;
+        ,
+    },
+    .{
+        .before = "        if (!state.options.stream) _ = try response.body();",
+        .after =
+        \\        if (state.options.response_handler) |handler| {
+        \\            handler.run(handler.context, &response) catch |err| {
+        \\                // Use normal response cleanup so Connection: close is respected.
+        \\                conn_released = true;
+        \\                response.deinit();
+        \\                return err;
+        \\            };
+        \\        } else if (!state.options.stream) {
+        \\            _ = try response.body();
+        \\        }
         ,
     },
     .{

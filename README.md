@@ -203,12 +203,40 @@ defer inspected.deinit();
 
 Create a fresh scope for each operation. Starting another scope with the same diagnostic clears its previous message; other requests do not touch it. An interactive exec session does not retain the diagnostic used to open it. For subsequent session requests, pass an optional diagnostic to `session.exitCode(diagnostic)` or in `session.resize()` options. WebSocket handshake errors do not expose Docker's HTTP response through this API.
 
-Connect before sharing a client between tasks. Use an allocator that supports the calling tasks, give each overlapping operation its own diagnostic, and finish requests and close streams and sessions before deinitializing the client.
+Select an exact API version or call `connect()` before sharing a client between tasks. Use an allocator that supports the calling tasks, give each overlapping operation its own diagnostic, and finish requests and close streams and sessions before deinitializing the client.
 
 `RestartOptions.timeout_seconds` controls Docker's stop grace period. `RestartOptions.timeout` independently controls the HTTP deadline and defaults to `.none`, matching stop operations.
 
 TCP transport uses HTTP when `tls` is null and HTTPS when it is configured. An empty TLS configuration uses system CA trust. Custom CAs and mutual-TLS client certificates are supported. TLS paths and directory handles are borrowed and must remain valid for the client's lifetime.
 With the pinned TLS dependency, use a DNS hostname matching the server certificate. An IP-SAN-only connection was observed to fail hostname validation. Server verification remains enabled by default.
+
+### API version and response limits
+
+By default, `Client.init()` performs no network I/O. Call `client.connect()` to
+negotiate the highest API version supported by both dockerz and the daemon.
+Set `.api_version = .{ .exact = version }` to use that version immediately:
+`connect()` then does nothing, and there is no `/version` probe or fallback.
+Pins outside dockerz's supported range (`1.40`–`1.55`) fail at initialization
+with `error.UnsupportedApiVersion`. The daemon can still reject the pin when
+you send a request. Unversioned endpoints such as `system().version()` remain
+available.
+
+```zig
+var client = try engine.Client.init(allocator, io, .{
+    .api_version = .{ .exact = .{ .major = 1, .minor = 47 } },
+    .response_body_limit = 32 * 1024 * 1024,
+    .error_body_limit = 64 * 1024,
+});
+defer client.deinit();
+```
+
+`response_body_limit` defaults to 8 MiB for buffered success bodies.
+`error_body_limit` defaults to 1 MiB for diagnostic bodies. An oversized
+success returns `error.ResponseTooLarge`; an oversized error keeps its usual
+HTTP error and sets `details_error` to `error.ResponseTooLarge` if you requested
+diagnostics. `Client.RequestOptions.max_body_bytes` can lower either limit for
+one call; some endpoints already set a smaller cap. These limits don't cap
+bytes read through a streaming response's reader or an upgraded session.
 
 ### Environment and Docker context discovery
 

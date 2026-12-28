@@ -6,12 +6,24 @@ const dusty = @import("dusty");
 const models = @import("generated/models.zig");
 
 const system_api = @import("system/root.zig");
-const Version = @import("system/version.zig").Version;
+const version_types = @import("system/version.zig");
+const Version = version_types.Version;
 
 const http = std.http;
 
+pub const ApiVersionPolicy = union(enum) {
+    negotiate,
+    exact: Version,
+};
+
 pub const ClientConfig = struct {
     transport: TransportConfig = .{ .unix = "/var/run/docker.sock" },
+    /// An exact version is selected at init without contacting the daemon.
+    api_version: ApiVersionPolicy = .negotiate,
+    /// Maximum accepted size of a buffered success body, in bytes.
+    response_body_limit: usize = 8 * 1024 * 1024,
+    /// Maximum accepted size of a buffered diagnostic body, in bytes.
+    error_body_limit: usize = 1024 * 1024,
 };
 
 pub const DockerError = struct {
@@ -39,15 +51,18 @@ pub const RequestDiagnostic = struct {
     }
 };
 
-/// Connect before issuing concurrent requests. Use an allocator that supports
-/// the calling tasks, and close all responses and sessions before deinit.
+/// Select an exact version or connect before issuing concurrent requests. Use
+/// an allocator that supports the calling tasks, and close all responses and
+/// sessions before deinit.
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     client: dusty.Client,
     transport: Transport,
     base_url: []const u8,
+    /// The selected API version, whether negotiated or pinned.
     negotiated_version: ?Version,
+    error_body_limit: usize,
 
     pub const BodyReader = dusty.FetchOptions.BodyReader;
 
@@ -57,7 +72,9 @@ pub const Client = struct {
         method: dusty.Method = .get,
         expected_status: dusty.Status = .ok,
         additional_expected_status: ?dusty.Status = null,
-        max_body_bytes: usize = 8 * 1024 * 1024,
+        /// Optionally lower the client limit for a buffered body on this request.
+        /// Does not limit reads through a streaming response's reader.
+        max_body_bytes: ?usize = null,
         payload: ?[]const u8 = null,
         /// Borrowed for this request. Mutually exclusive with `payload`.
         payload_reader: ?BodyReader = null,
@@ -75,6 +92,16 @@ pub const Client = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: ClientConfig) !Client {
+        const version: ?Version = switch (config.api_version) {
+            .negotiate => null,
+            .exact => |exact| version: {
+                if (!version_types.supported_versions.isSupported(exact)) {
+                    return error.UnsupportedApiVersion;
+                }
+                break :version exact;
+            },
+        };
+
         var transport = try Transport.init(allocator, config.transport);
         errdefer transport.deinit(allocator);
 
@@ -94,7 +121,7 @@ pub const Client = struct {
 
         var http_client = dusty.Client.init(allocator, io, .{
             .max_redirects = 0,
-            .max_response_size = 8 * 1024 * 1024,
+            .max_response_size = config.response_body_limit,
             .tls = switch (transport) {
                 .unix => .{},
                 .tcp => |tcp| tcp.tls orelse .{},
@@ -108,7 +135,8 @@ pub const Client = struct {
             .client = http_client,
             .transport = transport,
             .base_url = base_url,
-            .negotiated_version = null,
+            .negotiated_version = version,
+            .error_body_limit = config.error_body_limit,
         };
 
         return client;
@@ -121,6 +149,7 @@ pub const Client = struct {
         return .{ .client = self, .diagnostic = diagnostic };
     }
 
+    /// Negotiate with the daemon if no API version has already been selected.
     pub fn connect(self: *Client) !void {
         return self.requestScope(null).connect();
     }
@@ -227,7 +256,13 @@ pub const Client = struct {
             try headers.add(field.name, field.value);
         }
 
-        var response = try self.client.fetch(url, .{
+        const handling: ResponseHandling = .{
+            .client = self,
+            .options = &options,
+            .protocol = protocol,
+            .diagnostic = diagnostic,
+        };
+        return self.client.fetch(url, .{
             .method = options.method,
             .headers = &headers,
             .body = options.payload,
@@ -235,58 +270,63 @@ pub const Client = struct {
             .max_redirects = 0,
             .decompress = false,
             .timeout = options.timeout,
-            .stream = options.stream or protocol != null,
             .unix_socket_path = self.unixSocketPath(),
+            .response_handler = .{ .context = &handling, .run = ResponseHandling.run },
         });
-        errdefer response.deinit();
+    }
 
-        // An upgraded connection must never be returned to the HTTP pool.
-        if (response.status() == .switching_protocols) {
-            if (response.owner) |owner| owner.closing = true;
-        }
+    const ResponseHandling = struct {
+        client: *Client,
+        options: *const RequestOptions,
+        protocol: ?UpgradeProtocol,
+        diagnostic: ?*RequestDiagnostic,
 
-        response.max_response_size = @min(
-            response.max_response_size,
-            options.max_body_bytes,
-        );
+        fn run(context: *const anyopaque, response: *dusty.ClientResponse) anyerror!void {
+            const self: *const ResponseHandling = @ptrCast(@alignCast(context));
+            const status = response.status();
 
-        const matches_additional_status = if (options.additional_expected_status) |status|
-            response.status() == status
-        else
-            false;
-
-        if (response.status() != options.expected_status and !matches_additional_status) {
-            if (diagnostic) |out| {
-                var details: DockerError = .{ .status = response.status() };
-                if (self.readDockerMessage(&response)) |parsed| {
-                    details.parsed = parsed;
-                    details.message = parsed.value.message;
-                } else |err| {
-                    details.details_error = err;
-                }
-                out.docker_error = details;
+            // An upgraded connection must never be returned to the HTTP pool.
+            if (status == .switching_protocols) {
+                if (response.owner) |owner| owner.closing = true;
             }
 
-            return switch (response.status()) {
-                .not_found => error.NotFound,
-                .conflict => error.Conflict,
-                else => error.UnexpectedHttpStatus,
-            };
+            if (status != self.options.expected_status and
+                status != self.options.additional_expected_status)
+            {
+                if (self.diagnostic) |out| {
+                    const limit = self.client.error_body_limit;
+                    response.max_response_size = @min(limit, self.options.max_body_bytes orelse limit);
+                    var details: DockerError = .{ .status = status };
+                    if (self.client.readDockerMessage(response)) |parsed| {
+                        details.parsed = parsed;
+                        details.message = parsed.value.message;
+                    } else |err| {
+                        details.details_error = err;
+                    }
+                    out.docker_error = details;
+                }
+
+                return switch (status) {
+                    .not_found => error.NotFound,
+                    .conflict => error.Conflict,
+                    else => error.UnexpectedHttpStatus,
+                };
+            }
+
+            if (self.protocol) |protocol| {
+                const upgrade = response.headers().get("Upgrade") orelse return error.InvalidUpgrade;
+                if (!std.ascii.eqlIgnoreCase(upgrade, @tagName(protocol))) return error.InvalidUpgrade;
+            }
+
+            if (response.contentEncoding() != .identity) return error.UnsupportedContentEncoding;
+
+            if (self.options.max_body_bytes) |limit| {
+                response.max_response_size = @min(response.max_response_size, limit);
+            }
+
+            if (!self.options.stream and self.protocol == null) _ = try response.body();
         }
-
-        if (protocol) |value| {
-            const upgrade = response.headers().get("Upgrade") orelse return error.InvalidUpgrade;
-            if (!std.ascii.eqlIgnoreCase(upgrade, @tagName(value))) return error.InvalidUpgrade;
-        }
-
-        if (response.contentEncoding() != .identity) {
-            return error.UnsupportedContentEncoding;
-        }
-
-        response.max_response_size = @min(response.max_response_size, options.max_body_bytes);
-
-        return response;
-    }
+    };
 
     pub fn getJson(self: *Client, comptime T: type, options: RequestOptions) !std.json.Parsed(T) {
         return self.requestScope(null).getJson(T, options);
@@ -301,10 +341,6 @@ pub const Client = struct {
 
         const body = try response.body() orelse
             return error.EmptyResponseBody;
-
-        // Non-streaming fetches may already have buffered the body.
-        if (body.len > response.max_response_size)
-            return error.ResponseTooLarge;
 
         return std.json.parseFromSlice(
             DockerError.Message,
@@ -391,6 +427,16 @@ pub const RequestScope = struct {
 };
 
 fn servePing(io: std.Io, listener: *std.Io.net.Server, status: http.Status, body: []const u8) !void {
+    return serveResponse(io, listener, "/_ping", status, body);
+}
+
+fn serveResponse(
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    target: []const u8,
+    status: http.Status,
+    body: []const u8,
+) !void {
     const stream = try listener.accept(io);
     defer stream.close(io);
 
@@ -406,7 +452,7 @@ fn servePing(io: std.Io, listener: *std.Io.net.Server, status: http.Status, body
 
     try std.testing.expectEqual(http.Method.GET, request.head.method);
 
-    try std.testing.expectEqualStrings("/_ping", request.head.target);
+    try std.testing.expectEqualStrings(target, request.head.target);
 
     try request.respond(body, .{ .status = status, .keep_alive = false });
 }
@@ -506,6 +552,197 @@ test "client initialization does not require a running daemon" {
         .{ .transport = config },
     );
     defer client.deinit();
+}
+
+test "client API version pins the first request or negotiates by default" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    const transport: TransportConfig = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } };
+
+    {
+        var client = try Client.init(std.testing.allocator, io, .{
+            .transport = transport,
+            .api_version = .{ .exact = .{ .major = 1, .minor = 40 } },
+        });
+        defer client.deinit();
+
+        // The only request the server will accept is the actual operation.
+        var task = try io.concurrent(serveResponse, .{
+            io, &listener, "/v1.40/containers/json", .ok, "[]",
+        });
+        defer task.cancel(io) catch {};
+
+        try client.connect();
+        const containers = try client.containers().list(.{});
+        defer containers.deinit();
+        try task.await(io);
+    }
+
+    {
+        var client = try Client.init(std.testing.allocator, io, .{ .transport = transport });
+        defer client.deinit();
+
+        var version_task = try io.concurrent(serveResponse, .{
+            io, &listener, "/version", .ok, "{\"ApiVersion\":\"1.60\",\"MinAPIVersion\":\"1.41\"}",
+        });
+        defer version_task.cancel(io) catch {};
+        try client.connect();
+        try version_task.await(io);
+
+        var list_task = try io.concurrent(serveResponse, .{
+            io, &listener, "/v1.55/containers/json", .ok, "[]",
+        });
+        defer list_task.cancel(io) catch {};
+        const containers = try client.containers().list(.{});
+        defer containers.deinit();
+        try list_task.await(io);
+    }
+}
+
+test "client API version rejects pins outside the supported range" {
+    for ([_]Version{ .{ .major = 1, .minor = 39 }, .{ .major = 1, .minor = 56 } }) |version| {
+        try std.testing.expectError(error.UnsupportedApiVersion, Client.init(
+            std.testing.allocator,
+            std.testing.io,
+            .{ .api_version = .{ .exact = version } },
+        ));
+    }
+}
+
+test "client body limits apply at the boundary without capping streaming readers" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+        .response_body_limit = 3,
+    });
+    defer client.deinit();
+
+    const cases = [_]struct {
+        body: []const u8,
+        override: ?usize = null,
+        stream: bool = false,
+        rejected: bool = false,
+    }{
+        .{ .body = "123" },
+        .{ .body = "1234", .rejected = true },
+        .{ .body = "123", .override = 2, .rejected = true },
+        .{ .body = "1234", .override = 4, .rejected = true },
+        .{ .body = "1", .override = 0, .rejected = true },
+        .{ .body = "1234", .override = 2, .stream = true },
+    };
+    for (cases) |case| {
+        var task = try io.concurrent(servePing, .{ io, &listener, .ok, case.body });
+        defer task.cancel(io) catch {};
+
+        const response = client.request(.{
+            .target = "/_ping",
+            .versioned = false,
+            .max_body_bytes = case.override,
+            .stream = case.stream,
+        });
+        if (case.rejected) {
+            try std.testing.expectError(error.ResponseTooLarge, response);
+        } else {
+            var accepted = try response;
+            defer accepted.deinit();
+            if (case.stream) {
+                var buffer: [8]u8 = undefined;
+                var body = try accepted.reader(&buffer);
+                try std.testing.expectEqualStrings(case.body, try body.interface.take(case.body.len));
+            } else {
+                try std.testing.expectEqualStrings(case.body, (try accepted.body()).?);
+            }
+        }
+        try task.await(io);
+    }
+}
+
+test "client body limits can be raised above the default" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+
+    const size = (ClientConfig{}).response_body_limit + 1;
+    var client = try Client.init(allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+        .response_body_limit = size,
+    });
+    defer client.deinit();
+
+    const bytes = try allocator.alloc(u8, size);
+    defer allocator.free(bytes);
+    @memset(bytes, 'x');
+    var task = try io.concurrent(servePing, .{ io, &listener, .ok, bytes });
+    defer task.cancel(io) catch {};
+
+    var response = try client.request(.{ .target = "/_ping", .versioned = false });
+    defer response.deinit();
+    try std.testing.expectEqual(size, (try response.body()).?.len);
+    try task.await(io);
+}
+
+test "client body limits bound diagnostics separately and preserve HTTP errors" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+
+    const message = "{\"message\":\"missing\"}";
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+        .response_body_limit = 1,
+        .error_body_limit = message.len,
+    });
+    defer client.deinit();
+
+    const cases = [_]struct {
+        body: []const u8,
+        override: ?usize = null,
+        stream: bool = false,
+        rejected: bool = false,
+    }{
+        .{ .body = message },
+        .{ .body = message ++ " ", .override = message.len + 1, .rejected = true },
+        .{ .body = message ++ " ", .stream = true, .rejected = true },
+        .{ .body = message, .override = message.len - 1, .rejected = true },
+    };
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    for (cases) |case| {
+        var task = try io.concurrent(servePing, .{ io, &listener, .not_found, case.body });
+        defer task.cancel(io) catch {};
+        try std.testing.expectError(error.NotFound, client.requestScope(&diagnostic).request(.{
+            .target = "/_ping",
+            .versioned = false,
+            .stream = case.stream,
+            .max_body_bytes = case.override,
+        }));
+        const details = diagnostic.docker_error orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(dusty.Status.not_found, details.status);
+        if (case.rejected) {
+            try std.testing.expectEqual(error.ResponseTooLarge, details.details_error.?);
+            try std.testing.expect(details.message == null);
+        } else {
+            try std.testing.expectEqualStrings("missing", details.message.?);
+        }
+        try task.await(io);
+    }
 }
 
 test "Docker diagnostics survive response cleanup and clear before the next request" {

@@ -3,6 +3,7 @@ const std = @import("std");
 pub const models = @import("generated/models.zig");
 pub const Client = @import("client.zig").Client;
 pub const ClientConfig = @import("client.zig").ClientConfig;
+pub const ApiVersionPolicy = @import("client.zig").ApiVersionPolicy;
 pub const TransportConfig = @import("client.zig").TransportConfig;
 pub const RequestDiagnostic = @import("client.zig").RequestDiagnostic;
 pub const RequestScope = @import("client.zig").RequestScope;
