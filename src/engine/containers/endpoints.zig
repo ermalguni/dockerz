@@ -1,4 +1,5 @@
-const Endpoint = @import("../http.zig").Endpoint;
+const http = @import("../http.zig");
+const Endpoint = http.Endpoint;
 
 pub const List: Endpoint = .{
     .path = "/containers/json",
@@ -19,6 +20,28 @@ pub const Logs: Endpoint = .{
         .{ .field = "until", .name = "until", .tag = .int },
         .{ .field = "timestamps", .name = "timestamps", .tag = .boolean },
         .{ .field = "tail", .name = "tail", .tag = .uint },
+    },
+};
+
+const attach_query: []const http.QueryField = &.{
+    .{ .field = "detach_keys", .name = "detachKeys", .tag = .string },
+    .{ .field = "logs", .name = "logs", .tag = .boolean },
+    .{ .field = "stream", .name = "stream", .tag = .boolean },
+    .{ .field = "stdin", .name = "stdin", .tag = .boolean },
+    .{ .field = "stdout", .name = "stdout", .tag = .boolean },
+    .{ .field = "stderr", .name = "stderr", .tag = .boolean },
+};
+
+pub const Attach: Endpoint = .{ .path = "/containers/{f}/attach", .query = attach_query };
+pub const AttachWebSocket: Endpoint = .{
+    .path = "/containers/{f}/attach/ws",
+    .query = attach_query,
+};
+pub const Resize: Endpoint = .{
+    .path = "/containers/{f}/resize",
+    .query = &.{
+        .{ .field = "rows", .name = "h", .tag = .uint },
+        .{ .field = "columns", .name = "w", .tag = .uint },
     },
 };
 

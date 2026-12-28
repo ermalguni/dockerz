@@ -22,7 +22,7 @@ pub fn copy(
 }
 
 // The reader must have room for the eight-byte Docker frame header.
-fn copyBody(
+pub fn copyBody(
     reader: *std.Io.Reader,
     format: Format,
     output: Output,

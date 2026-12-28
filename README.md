@@ -285,6 +285,32 @@ Use `.follow = true` to keep reading until Docker closes the stream. Follow mode
 flushes output as it arrives; otherwise the caller flushes the writers. `timeout`
 covers only the logs response headers, not the streamed body.
 
+### Container attach
+
+`client.containers().attach(id, options)` connects to the container’s main
+process. By default it streams live stdout and stderr. Set `.stdin = true` to
+send input through `session.writer().?`, and flush after writing. The container
+must have been created with `OpenStdin` to accept input. Set `.logs = true` to
+replay existing output, or combine it with `.stream = false` for replay only.
+
+Use `session.copyOutput(.{ .stdout = out, .stderr = err })` to stream and separate
+output. A TTY merges both channels into stdout. `session.reader()` exposes the
+wire bytes instead. Resize the container TTY with
+`client.containers().resize(id, .{ .rows = 24, .columns = 80 })`.
+
+`attachWebSocket(id, options)` offers the same attachment via WebSocket, with
+merged output. Use `send(bytes)` for stdin and `receive()` for output. Each
+returned slice is valid until the next receive; `null` means the session ended.
+With API versions before 1.42, Docker ignores WebSocket channel flags, so all
+three channels must be requested explicitly.
+
+Keep the client alive until the session is closed. Stop reading and writing
+before calling `session.deinit()`. Attach does not start a new process or
+forward terminal signals automatically.
+
+For a live smoke test using an Alpine image already on the local daemon:
+`DOCKERZ_TEST_IMAGE=alpine:3.22 zig build test -Ddocker-integration=true -Dtest-filter='integration: container attach'`.
+
 ### Container exec
 
 `client.containers().exec(id, options, output)` runs `options.command` in a
@@ -293,9 +319,9 @@ does not invoke a shell unless you request one. The call accepts environment
 entries, a user, and a working directory. It flushes stdout and stderr to the
 supplied writers as bytes arrive and discards channels without writers.
 
-A nonzero exit code is a return value. Interactive stdin, TTYs, and detached
-execution are not supported. The timeout applies to each HTTP request; it
-does not bound the command's runtime or the streamed output.
+A nonzero exit code is a return value. Use `execInteractive` for a new process
+with an attached TTY and stdin. Detached execution is not supported. The
+timeout applies to each HTTP request, not the command’s runtime or its output.
 
 To run the live logs and exec smoke tests, set `DOCKERZ_TEST_IMAGE` to an image
 already on the local daemon with `/bin/sh` and `sleep`, then run

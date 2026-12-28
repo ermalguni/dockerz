@@ -137,6 +137,20 @@ pub const Client = struct {
         return self.allocator.print("{s}/v{d}.{d}{s}", .{ self.base_url, vers.major, vers.minor, target });
     }
 
+    fn unixSocketPath(self: *const Client) ?[]const u8 {
+        return switch (self.transport) {
+            .unix => |unix| unix.socket_path,
+            .tcp => null,
+        };
+    }
+
+    pub fn connectWebSocket(self: *Client, target: []const u8) !dusty.WebSocketClient {
+        self.clearLastError();
+        const url = try self.buildUrl(target, true);
+        defer self.allocator.free(url);
+        return self.client.connectWebSocket(url, .{ .unix_socket_path = self.unixSocketPath() });
+    }
+
     pub fn request(self: *Client, options: RequestOptions) !dusty.ClientResponse {
         self.clearLastError();
         const url = try self.buildUrl(options.target, options.versioned);
@@ -172,10 +186,7 @@ pub const Client = struct {
             .decompress = false,
             .timeout = options.timeout,
             .stream = options.stream or options.upgrade_tcp,
-            .unix_socket_path = switch (self.transport) {
-                .unix => |unix| unix.socket_path,
-                .tcp => null,
-            },
+            .unix_socket_path = self.unixSocketPath(),
         });
         errdefer response.deinit();
 

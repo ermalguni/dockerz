@@ -1,4 +1,5 @@
 const std = @import("std");
+const dusty = @import("dusty");
 const Client = @import("../client.zig").Client;
 const models = @import("../generated/models.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
@@ -65,6 +66,98 @@ pub const LogOptions = struct {
     /// Null inspects the container's TTY setting before fetching logs.
     format: ?StreamFormat = null,
     /// Applies through receipt of the logs response headers, not the streamed body.
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const AttachOptions = struct {
+    detach_keys: ?[]const u8 = null,
+    /// Replay previous logs before any live output.
+    logs: bool = false,
+    stream: bool = true,
+    stdin: bool = false,
+    stdout: bool = true,
+    stderr: bool = true,
+
+    fn validate(self: AttachOptions) !void {
+        if (!self.stream and !self.logs) return error.NoAttachSource;
+        if (self.stdin and !self.stream) return error.AttachStdinRequiresStream;
+        if (!self.stdin and !self.stdout and !self.stderr) return error.NoAttachChannels;
+    }
+};
+
+/// Owns the upgraded connection. Do not copy. The client must outlive it.
+/// One task may read and one may write; stop both before calling deinit.
+pub const AttachSession = struct {
+    response: dusty.ClientResponse,
+    format: StreamFormat,
+    stdin: bool,
+
+    /// Wire bytes: raw for TTYs, framed otherwise. Use copyOutput to demultiplex.
+    pub fn reader(self: *AttachSession) *std.Io.Reader {
+        return self.response.transport.reader;
+    }
+
+    /// Null unless stdin was requested. Flush after writing interactive input.
+    pub fn writer(self: *AttachSession) ?*std.Io.Writer {
+        return if (self.stdin) self.response.transport.writer else null;
+    }
+
+    /// Drains output until disconnect and flushes it as it arrives.
+    /// TTY output goes to stdout. Omitted writers discard their channels.
+    /// Do not read from reader while this is running.
+    pub fn copyOutput(self: *AttachSession, output: StreamOutput) !void {
+        docker_stream.copyBody(self.reader(), self.format, output, true) catch |err|
+            return if (err == error.ReadFailed)
+                self.response.transport.getReadError() orelse err
+            else
+                err;
+    }
+
+    pub fn deinit(self: *AttachSession) void {
+        self.response.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Owns the WebSocket. Do not copy. The client must outlive it.
+/// One task may receive while another sends; stop both before calling deinit.
+pub const WebSocketAttachSession = struct {
+    websocket: dusty.WebSocketClient,
+    stdin: bool,
+
+    pub fn send(self: *WebSocketAttachSession, input: []const u8) !void {
+        if (!self.stdin) return error.AttachStdinDisabled;
+        try self.websocket.send(.binary, input);
+    }
+
+    /// Returns merged output, borrowed until the next receive. Null means EOF.
+    pub fn receive(self: *WebSocketAttachSession) !?[]const u8 {
+        const message = self.websocket.receive() catch |err| switch (err) {
+            error.EndOfStream => return null,
+            error.SocketUnconnected, error.ConnectionResetByPeer => {
+                // Docker can disconnect before Dusty flushes its control reply.
+                // Keep read-side connection failures visible to the caller.
+                if (self.websocket.ws.transport.getReadError() != null) return err;
+                return null;
+            },
+            else => return err,
+        };
+        return switch (message.type) {
+            .binary, .text => message.data,
+            .close => null,
+            else => return error.InvalidAttachWebSocketMessage,
+        };
+    }
+
+    pub fn deinit(self: *WebSocketAttachSession) void {
+        self.websocket.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const ResizeOptions = struct {
+    rows: u32,
+    columns: u32,
     timeout: std.Io.Timeout = .none,
 };
 
@@ -676,6 +769,103 @@ pub const Containers = struct {
         try docker_stream.copy(&response, format, output, options.follow);
     }
 
+    /// Attaches to the container's main process via an HTTP TCP upgrade.
+    pub fn attach(
+        self: Containers,
+        name_or_id: []const u8,
+        options: AttachOptions,
+    ) !AttachSession {
+        try options.validate();
+        const version = self.client.negotiated_version orelse
+            return error.ApiVersionNotNegotiated;
+        // Before v1.42, Docker labeled both stream formats as raw.
+        const inspected = if (version.order(.{ .major = 1, .minor = 42 }) == .lt)
+            try self.get(name_or_id)
+        else
+            null;
+        defer if (inspected) |value| value.deinit();
+
+        const container = if (inspected) |value|
+            value.value.Id orelse return error.InvalidContainerInspect
+        else
+            name_or_id;
+        const legacy_format: ?StreamFormat = if (inspected) |value| format: {
+            const config = value.value.Config orelse return error.InvalidContainerInspect;
+            const tty = config.Tty orelse return error.InvalidContainerInspect;
+            break :format if (tty) .raw else .multiplexed;
+        } else null;
+
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        const id: std.Uri.Component = .{ .raw = container };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Attach,
+            .{std.fmt.alt(id, .formatEscaped)},
+            options,
+        );
+
+        var response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .expected_status = .switching_protocols,
+            .upgrade_tcp = true,
+        });
+        errdefer response.deinit();
+
+        const format = legacy_format orelse try attachStreamFormat(&response);
+        return .{ .response = response, .format = format, .stdin = options.stdin };
+    }
+
+    /// Attaches via WebSocket. Docker merges stdout and stderr into one stream.
+    pub fn attachWebSocket(
+        self: Containers,
+        name_or_id: []const u8,
+        options: AttachOptions,
+    ) !WebSocketAttachSession {
+        try options.validate();
+        const version = self.client.negotiated_version orelse
+            return error.ApiVersionNotNegotiated;
+        if (version.order(.{ .major = 1, .minor = 42 }) == .lt) {
+            // Older daemons ignore the channel flags and always attach all three.
+            if (!options.stdin or !options.stdout or !options.stderr)
+                return error.UnsupportedWebSocketAttachChannels;
+        }
+
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.AttachWebSocket,
+            .{std.fmt.alt(id, .formatEscaped)},
+            options,
+        );
+        return .{
+            .websocket = try self.client.connectWebSocket(target.writer.buffered()),
+            .stdin = options.stdin,
+        };
+    }
+
+    /// Resizes the main process's TTY, not an exec session's TTY.
+    pub fn resize(self: Containers, name_or_id: []const u8, options: ResizeOptions) !void {
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.Resize,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{ .rows = @as(u64, options.rows), .columns = @as(u64, options.columns) },
+        );
+        var response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .method = .post,
+            .timeout = options.timeout,
+        });
+        response.deinit();
+    }
+
     /// Starts a command with attached stdin and a TTY. Read output until EOF
     /// before requesting the exit code.
     pub fn execInteractive(
@@ -1038,6 +1228,16 @@ pub const Containers = struct {
     }
 };
 
+fn attachStreamFormat(response: *const dusty.ClientResponse) !StreamFormat {
+    const content_type = response.headers().get("Content-Type") orelse
+        return error.InvalidAttachContentType;
+    if (std.ascii.eqlIgnoreCase(content_type, "application/vnd.docker.raw-stream")) return .raw;
+    if (std.ascii.eqlIgnoreCase(content_type, "application/vnd.docker.multiplexed-stream")) {
+        return .multiplexed;
+    }
+    return error.InvalidAttachContentType;
+}
+
 fn serveWaitTest(
     io: std.Io,
     listener: *std.Io.net.Server,
@@ -1125,7 +1325,11 @@ const RuntimeTestResponse = struct {
     request_body: ?[]const u8 = null,
     request_content_type: ?[]const u8 = null,
     close_delimited: bool = false,
-    upgraded_input: ?[]const u8 = null,
+    tcp_upgrade: ?struct {
+        content_type: []const u8 = "application/vnd.docker.raw-stream",
+        input: ?[]const u8 = null,
+        reply: []const u8 = "",
+    } = null,
 };
 
 test "Engine container name is a query option and conflicts propagate" {
@@ -1279,6 +1483,17 @@ fn serveRuntimeTest(
                 request.head.content_type orelse return error.TestUnexpectedResult,
             );
         }
+        if (response.tcp_upgrade != null) {
+            var headers = request.iterateHeaders();
+            var upgrade_requested = false;
+            while (headers.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "Upgrade")) {
+                    try std.testing.expectEqualStrings("tcp", header.value);
+                    upgrade_requested = true;
+                }
+            }
+            try std.testing.expect(upgrade_requested);
+        }
         if (response.request_json orelse response.request_body) |expected| {
             var buffer: [4096]u8 = undefined;
             const body = try request.readerExpectContinue(&buffer);
@@ -1287,15 +1502,22 @@ fn serveRuntimeTest(
             try std.testing.expectEqualStrings(expected, bytes);
         }
 
-        if (response.upgraded_input) |expected| {
-            try writer.interface.writeAll(
+        if (response.tcp_upgrade) |upgrade| {
+            try writer.interface.print(
                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" ++
-                    "Upgrade: tcp\r\n\r\n$ ",
+                    "Upgrade: tcp\r\nContent-Type: {s}\r\n\r\n",
+                .{upgrade.content_type},
             );
+            for (response.chunks) |chunk| {
+                try writer.interface.writeAll(chunk);
+                try writer.interface.flush();
+            }
             try writer.interface.flush();
-            try std.testing.expectEqualStrings(expected, try reader.interface.take(expected.len));
-            try writer.interface.writeAll("bye\n");
-            try writer.interface.flush();
+            if (upgrade.input) |expected| {
+                try std.testing.expectEqualStrings(expected, try reader.interface.take(expected.len));
+                try writer.interface.writeAll(upgrade.reply);
+                try writer.interface.flush();
+            }
             continue;
         }
 
@@ -1753,9 +1975,9 @@ test "container exec interactive preserves prompt bytes and exchanges terminal i
         .{
             .target = "/v1.55/exec/exec-id/start",
             .method = .POST,
-            .chunks = &.{},
+            .chunks = &.{"$ "},
             .request_json = "{\"Detach\":false,\"Tty\":true}",
-            .upgraded_input = "exit 7\n",
+            .tcp_upgrade = .{ .input = "exit 7\n", .reply = "bye\n" },
         },
         .{ .target = "/v1.55/exec/exec-id/resize?h=24&w=80", .method = .POST, .chunks = &.{} },
         .{ .target = "/v1.55/exec/exec-id/json", .chunks = &.{"{\"Running\":false,\"ExitCode\":7}"} },
@@ -1776,6 +1998,214 @@ test "container exec interactive preserves prompt bytes and exchanges terminal i
     try session.resize(.{ .rows = 24, .columns = 80 });
     try std.testing.expectEqual(@as(i64, 7), try session.exitCode());
     try task.await(io);
+}
+
+test "container attach exchanges main process TTY bytes and resizes its terminal" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/attach?detachKeys=ctrl-x%2Cctrl-y" ++
+                "&logs=true&stream=true&stdin=true&stdout=true&stderr=true",
+            .method = .POST,
+            .chunks = &.{"$ "},
+            .tcp_upgrade = .{ .input = "exit\n", .reply = "bye\n" },
+        },
+        .{ .target = "/v1.55/containers/job/resize?h=24&w=80", .method = .POST, .chunks = &.{} },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    var session = try containers.attach("job", .{
+        .stdin = true,
+        .logs = true,
+        .detach_keys = "ctrl-x,ctrl-y",
+    });
+    defer session.deinit();
+    try std.testing.expectEqual(.raw, session.format);
+    try std.testing.expectEqualStrings("$ ", try session.reader().take(2));
+    const input = session.writer().?;
+    try input.writeAll("exit\n");
+    try input.flush();
+
+    var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stdout.deinit();
+    try session.copyOutput(.{ .stdout = &stdout.writer });
+    try std.testing.expectEqualStrings("bye\n", stdout.written());
+
+    try containers.resize("job", .{ .rows = 24, .columns = 80 });
+    try task.await(io);
+}
+
+test "container attach demultiplexes modern and legacy logs-only streams" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+
+    const query = "?logs=true&stream=false&stdin=false&stdout=true&stderr=true";
+    const chunks: []const []const u8 = &.{
+        "\x01\x00",
+        "\x00\x00\x00\x00\x00\x03out",
+        "\x02\x00\x00\x00\x00\x00\x00\x03err",
+    };
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/job/attach" ++ query,
+            .method = .POST,
+            .chunks = chunks,
+            .tcp_upgrade = .{ .content_type = "application/vnd.docker.multiplexed-stream" },
+        },
+        .{
+            .target = "/v1.41/containers/job/json",
+            .chunks = &.{"{\"Id\":\"abc\",\"Config\":{\"Tty\":false}}"},
+        },
+        .{
+            .target = "/v1.41/containers/abc/attach" ++ query,
+            .method = .POST,
+            .chunks = chunks,
+            .tcp_upgrade = .{},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    for ([_]u8{ 55, 41 }) |minor| {
+        client.negotiated_version = .{ .major = 1, .minor = minor };
+        var session = try client.containers().attach("job", .{ .stream = false, .logs = true });
+        defer session.deinit();
+        try std.testing.expectEqual(null, session.writer());
+
+        var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer stdout.deinit();
+        var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer stderr.deinit();
+        try session.copyOutput(.{ .stdout = &stdout.writer, .stderr = &stderr.writer });
+        try std.testing.expectEqualStrings("out", stdout.written());
+        try std.testing.expectEqualStrings("err", stderr.written());
+    }
+    try task.await(io);
+}
+
+test "container attach surfaces daemon errors and rejects non-Docker streams" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{ .transport = .{ .tcp = .{
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+    } } });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const query = "?logs=false&stream=true&stdin=false&stdout=true&stderr=true";
+    const responses = [_]RuntimeTestResponse{
+        .{
+            .target = "/v1.55/containers/missing/attach" ++ query,
+            .method = .POST,
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container\"}"},
+        },
+        .{
+            .target = "/v1.55/containers/job/attach" ++ query,
+            .method = .POST,
+            .chunks = &.{},
+            .tcp_upgrade = .{ .content_type = "text/plain" },
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    try std.testing.expectError(error.NoAttachSource, containers.attach("job", .{ .stream = false }));
+    try std.testing.expectError(error.AttachStdinRequiresStream, containers.attach("job", .{
+        .stream = false,
+        .logs = true,
+        .stdin = true,
+    }));
+    try std.testing.expectError(error.NoAttachChannels, containers.attach("job", .{
+        .stdout = false,
+        .stderr = false,
+    }));
+    try std.testing.expectError(error.NotFound, containers.attach("missing", .{}));
+    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectError(error.InvalidAttachContentType, containers.attach("job", .{}));
+    try task.await(io);
+}
+
+test "integration: container attach resizes a live TTY and exchanges WebSocket input" {
+    if (!@import("test_options").docker_integration) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const image = std.testing.environ.getAlloc(allocator, "DOCKERZ_TEST_IMAGE") catch |err|
+        switch (err) {
+            error.EnvironmentVariableMissing => return error.SkipZigTest,
+            else => return err,
+        };
+    defer allocator.free(image);
+
+    var client = try Client.init(allocator, io, .{});
+    defer client.deinit();
+    try client.connect();
+    const containers = client.containers();
+
+    for ([_]bool{ true, false }) |tty| {
+        const created = try containers.create(.{
+            .config = .{
+                .Image = image,
+                .Entrypoint = &.{"/bin/sh"},
+                .Cmd = &.{
+                    "-c",
+                    "read -r -t 5 value || exit 1; if [ -t 0 ]; then stty size; fi; " ++
+                        "printf 'out:%s\\n' \"$value\"; printf 'err:%s\\n' \"$value\" >&2",
+                },
+                .OpenStdin = true,
+                .Tty = tty,
+                .NetworkDisabled = true,
+            },
+            .host_config = null,
+            .networking_config = null,
+        }, .{});
+        defer created.deinit();
+        const id = created.value.Id;
+        defer containers.remove(id, .{ .force = true }) catch |err| {
+            std.log.err("Failed to remove attach test container: {s}", .{@errorName(err)});
+        };
+
+        try containers.start(id, .{});
+        var buffer: [512]u8 = undefined;
+        var output: std.Io.Writer = .fixed(&buffer);
+        if (tty) {
+            var session = try containers.attach(id, .{ .stdin = true });
+            defer session.deinit();
+            try containers.resize(id, .{ .rows = 24, .columns = 80 });
+            try session.writer().?.writeAll("hello\n");
+            try session.writer().?.flush();
+            // The TTY echoes the input before the process writes both output channels.
+            const expected = "hello\r\n24 80\r\nout:hello\r\nerr:hello\r\n";
+            try std.testing.expectEqualStrings(expected, try session.reader().take(expected.len));
+        } else {
+            var session = try containers.attachWebSocket(id, .{ .stdin = true });
+            defer session.deinit();
+            try session.send("hello\n");
+            while (try session.receive()) |bytes| try output.writeAll(bytes);
+            try std.testing.expect(std.mem.find(u8, output.buffered(), "out:hello\n") != null);
+            try std.testing.expect(std.mem.find(u8, output.buffered(), "err:hello\n") != null);
+        }
+    }
 }
 
 test "container exec separates close-delimited output and returns a nonzero exit code" {
