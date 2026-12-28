@@ -89,6 +89,15 @@ pub const Archive: Endpoint = .{
     },
 };
 
+pub const UploadArchive: Endpoint = .{
+    .path = "/containers/{f}/archive",
+    .query = &.{
+        .{ .field = "path", .name = "path", .tag = .string },
+        .{ .field = "no_overwrite_dir_non_dir", .name = "noOverwriteDirNonDir", .tag = .boolean },
+        .{ .field = "copy_uid_gid", .name = "copyUIDGID", .tag = .boolean },
+    },
+};
+
 pub const Get: Endpoint = .{
     .path = "/containers/{f}/json",
 };

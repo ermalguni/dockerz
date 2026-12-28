@@ -24,6 +24,29 @@ pub const ArchiveOptions = struct {
     timeout: std.Io.Timeout = .none,
 };
 
+pub const UploadArchiveOptions = struct {
+    /// If true, unpacking fails when an existing directory would be replaced
+    /// with a non-directory or vice versa.
+    no_overwrite_dir_non_dir: ?bool = null,
+    /// If true, copies UID/GID maps to the destination file or directory.
+    copy_uid_gid: ?bool = null,
+    /// Applies to the HTTP upload request and response.
+    timeout: std.Io.Timeout = .none,
+};
+
+pub const UploadArchiveReaderOptions = struct {
+    /// Maximum tar bytes to buffer before failing with `error.ArchiveTooLarge`.
+    /// Null leaves the read unbounded.
+    max_archive_bytes: ?usize = null,
+    /// If true, unpacking fails when an existing directory would be replaced
+    /// with a non-directory or vice versa.
+    no_overwrite_dir_non_dir: ?bool = null,
+    /// If true, copies UID/GID maps to the destination file or directory.
+    copy_uid_gid: ?bool = null,
+    /// Applies to the HTTP upload request and response.
+    timeout: std.Io.Timeout = .none,
+};
+
 pub const ReadFileOptions = struct {
     /// Maximum regular-file payload size, excluding tar headers and padding.
     max_file_bytes: u64,
@@ -316,6 +339,75 @@ pub const Containers = struct {
         var body = try response.reader(&buffer);
         copyArchive(&body.interface, destination, options.max_archive_bytes) catch |err|
             return if (err == error.ReadFailed) body.err orelse err else err;
+    }
+
+    /// Uploads a tar archive (uncompressed or gzip/bzip2/xz-compressed) to be
+    /// extracted into an existing directory `path` inside the container.
+    pub fn uploadArchive(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        archive: []const u8,
+        options: UploadArchiveOptions,
+    ) !void {
+        if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidContainerPath;
+
+        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        defer target.deinit();
+
+        const id: std.Uri.Component = .{ .raw = name_or_id };
+        try writeEndpointTarget(
+            &target.writer,
+            Endpoints.UploadArchive,
+            .{std.fmt.alt(id, .formatEscaped)},
+            .{
+                .path = path,
+                .no_overwrite_dir_non_dir = options.no_overwrite_dir_non_dir,
+                .copy_uid_gid = options.copy_uid_gid,
+            },
+        );
+
+        var response = try self.client.request(.{
+            .target = target.writer.buffered(),
+            .versioned = true,
+            .method = .put,
+            .expected_status = .ok,
+            .payload = archive,
+            .content_type = "application/x-tar",
+            .timeout = options.timeout,
+        });
+        defer response.deinit();
+    }
+
+    /// Reads a tar archive from `source` (bounded by `options.max_archive_bytes`)
+    /// and uploads it to be extracted into `path` inside the container.
+    pub fn uploadArchiveReader(
+        self: Containers,
+        name_or_id: []const u8,
+        path: []const u8,
+        source: *std.Io.Reader,
+        options: UploadArchiveReaderOptions,
+    ) !void {
+        if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null)
+            return error.InvalidContainerPath;
+
+        const limit: std.Io.Limit = if (options.max_archive_bytes) |max|
+            if (max == std.math.maxInt(usize)) .unlimited else .limited(max)
+        else
+            .unlimited;
+
+        const archive = source.allocRemaining(self.client.allocator, limit) catch |err| switch (err) {
+            error.StreamTooLong => return error.ArchiveTooLarge,
+            else => return err,
+        };
+        defer self.client.allocator.free(archive);
+
+        return self.uploadArchive(name_or_id, path, archive, .{
+            .no_overwrite_dir_non_dir = options.no_overwrite_dir_non_dir,
+            .copy_uid_gid = options.copy_uid_gid,
+            .timeout = options.timeout,
+        });
     }
 
     /// Streams only the payload of a single regular-file archive entry.
@@ -1030,6 +1122,8 @@ const RuntimeTestResponse = struct {
     method: std.http.Method = .GET,
     status: std.http.Status = .ok,
     request_json: ?[]const u8 = null,
+    request_body: ?[]const u8 = null,
+    request_content_type: ?[]const u8 = null,
     close_delimited: bool = false,
     upgraded_input: ?[]const u8 = null,
 };
@@ -1179,8 +1273,14 @@ fn serveRuntimeTest(
         var request = try server.receiveHead();
         try std.testing.expectEqual(response.method, request.head.method);
         try std.testing.expectEqualStrings(response.target, request.head.target);
-        if (response.request_json) |expected| {
-            var buffer: [512]u8 = undefined;
+        if (response.request_content_type) |expected_content_type| {
+            try std.testing.expectEqualStrings(
+                expected_content_type,
+                request.head.content_type orelse return error.TestUnexpectedResult,
+            );
+        }
+        if (response.request_json orelse response.request_body) |expected| {
+            var buffer: [4096]u8 = undefined;
             const body = try request.readerExpectContinue(&buffer);
             const bytes = try body.allocRemaining(std.testing.allocator, .limited(buffer.len));
             defer std.testing.allocator.free(bytes);
@@ -1989,4 +2089,190 @@ test "listDirectory falls back to listDirectoryExec on ResponseTooLarge and pres
     );
 
     try task.await(io);
+}
+
+test "container uploadArchive sends tar body, query options, and maps errors" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const payload = "\x00\xff\n";
+    const tar = archiveTestHeader('0', payload.len) ++
+        payload.* ++
+        @as([512 - payload.len + 1024]u8, @splat(0));
+    const path = "/a b+&%";
+    const base_target = "/v1.55/containers/job%201/archive?path=%2Fa%20b%2B%26%25";
+
+    const cases = [_]RuntimeTestResponse{
+        .{
+            .target = base_target,
+            .method = .PUT,
+            .request_content_type = "application/x-tar",
+            .request_body = &tar,
+            .chunks = &.{},
+        },
+        .{
+            .target = base_target ++ "&noOverwriteDirNonDir=true&copyUIDGID=false",
+            .method = .PUT,
+            .request_content_type = "application/x-tar",
+            .request_body = &tar,
+            .chunks = &.{},
+        },
+        .{
+            .target = base_target,
+            .method = .PUT,
+            .status = .bad_request,
+            .chunks = &.{"{\"message\":\"not a directory\"}"},
+        },
+        .{
+            .target = base_target,
+            .method = .PUT,
+            .status = .forbidden,
+            .chunks = &.{"{\"message\":\"container rootfs is read-only\"}"},
+        },
+        .{
+            .target = base_target,
+            .method = .PUT,
+            .status = .not_found,
+            .chunks = &.{"{\"message\":\"No such container: job 1\"}"},
+        },
+    };
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &cases });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    try std.testing.expectError(
+        error.InvalidContainerPath,
+        containers.uploadArchive("job 1", "", &tar, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidContainerPath,
+        containers.uploadArchive("job 1", "/bad\x00path", &tar, .{}),
+    );
+
+    try containers.uploadArchive("job 1", path, &tar, .{});
+    try containers.uploadArchive("job 1", path, &tar, .{
+        .no_overwrite_dir_non_dir = true,
+        .copy_uid_gid = false,
+    });
+
+    try std.testing.expectError(
+        error.UnexpectedHttpStatus,
+        containers.uploadArchive("job 1", path, &tar, .{}),
+    );
+    try std.testing.expectEqual(@import("dusty").Status.bad_request, client.last_error.?.status);
+    try std.testing.expectEqualStrings("not a directory", client.last_error.?.message.?);
+
+    try std.testing.expectError(
+        error.UnexpectedHttpStatus,
+        containers.uploadArchive("job 1", path, &tar, .{}),
+    );
+    try std.testing.expectEqual(@import("dusty").Status.forbidden, client.last_error.?.status);
+    try std.testing.expectEqualStrings(
+        "container rootfs is read-only",
+        client.last_error.?.message.?,
+    );
+
+    try std.testing.expectError(
+        error.NotFound,
+        containers.uploadArchive("job 1", path, &tar, .{}),
+    );
+    try std.testing.expectEqualStrings("No such container: job 1", client.last_error.?.message.?);
+
+    try task.await(io);
+}
+
+test "container uploadArchiveReader streams bounded tar input" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+    client.negotiated_version = .{ .major = 1, .minor = 55 };
+
+    const payload = "hello";
+    const tar = archiveTestHeader('0', payload.len) ++
+        payload.* ++
+        @as([512 - payload.len + 1024]u8, @splat(0));
+
+    const cases = [_]RuntimeTestResponse{.{
+        .target = "/v1.55/containers/job/archive?path=%2Ftmp&copyUIDGID=true",
+        .method = .PUT,
+        .request_content_type = "application/x-tar",
+        .request_body = &tar,
+        .chunks = &.{},
+    }};
+    var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &cases });
+    defer _ = task.cancel(io) catch {};
+
+    const containers = client.containers();
+    var reader: std.Io.Reader = .fixed(&tar);
+    try containers.uploadArchiveReader("job", "/tmp", &reader, .{
+        .max_archive_bytes = tar.len,
+        .copy_uid_gid = true,
+    });
+
+    reader = .fixed(&tar);
+    try std.testing.expectError(
+        error.ArchiveTooLarge,
+        containers.uploadArchiveReader("job", "/tmp", &reader, .{
+            .max_archive_bytes = tar.len - 1,
+        }),
+    );
+
+    try task.await(io);
+}
+
+test "integration: container uploadArchive extracts files into a container" {
+    if (!@import("test_options").docker_integration) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const image = std.testing.environ.getAlloc(allocator, "DOCKERZ_TEST_IMAGE") catch |err|
+        switch (err) {
+            error.EnvironmentVariableMissing => return error.SkipZigTest,
+            else => return err,
+        };
+    defer allocator.free(image);
+
+    var client = try Client.init(allocator, std.testing.io, .{});
+    defer client.deinit();
+    try client.connect();
+    const containers = client.containers();
+
+    const created = try containers.create(.{
+        .config = .{ .Image = image },
+        .host_config = null,
+        .networking_config = null,
+    }, .{});
+    defer created.deinit();
+    const id = created.value.Id;
+    defer containers.remove(id, .{ .force = true }) catch |err| {
+        std.log.err("Failed to remove upload test container: {s}", .{@errorName(err)});
+    };
+
+    var tar_buffer: std.Io.Writer.Allocating = .init(allocator);
+    defer tar_buffer.deinit();
+    var tar_writer: std.tar.Writer = .{ .underlying_writer = &tar_buffer.writer };
+    try tar_writer.writeFileBytes("uploaded.txt", "hello from dockerz\n", .{ .mode = 0o644 });
+    try tar_writer.finish();
+
+    try containers.uploadArchive(id, "/tmp", tar_buffer.written(), .{});
+
+    var read_back: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&read_back);
+    try containers.readFile(id, "/tmp/uploaded.txt", &writer, .{ .max_file_bytes = read_back.len });
+    try std.testing.expectEqualStrings("hello from dockerz\n", writer.buffered());
 }
