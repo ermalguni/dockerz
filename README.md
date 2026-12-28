@@ -9,7 +9,7 @@ The Compose loader accepts a single YAML document from memory and returns an are
 Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
-- Service: `image`, `container_name`, `command`, `environment`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `depends_on`.
+- Service: `image`, `container_name`, `command`, `environment`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `healthcheck`, `depends_on`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
@@ -84,24 +84,61 @@ owned container, `up()` reports `ContainerNameChanged`, even with replacement
 enabled. To apply the new name, run `downProject()` and then `up()`. This
 interrupts the project but preserves its named volumes.
 
-### Service dependencies
+### Healthchecks and service readiness
 
-`depends_on` accepts a list of service names or a mapping with
-`condition: service_started`. Dependencies are created and started before
-their dependents. A successful start does not imply application readiness.
-Other conditions, optional dependencies, and restart propagation are
-unsupported. Unknown, duplicate, self-referencing, and cyclic dependencies
-fail validation before Docker is contacted.
+Use `healthcheck` to override a service image’s probe. `test` accepts a shell
+command string or a list starting with `CMD`, `CMD-SHELL`, or `NONE`.
+`disable: true` and `test: [NONE]` turn off the probe. Omitted settings inherit
+from the image. `interval`, `timeout`, `start_period`, and `start_interval`
+take durations such as `500ms` or `1m30s`; `retries` takes an integer.
+`start_interval` requires Engine API 1.44 or newer. Changing a healthcheck on an
+existing container follows the normal `container_replacement` policy.
 
 ```yaml
 name: demo
 services:
   web:
     image: nginx
-    depends_on: [cache]
+    depends_on:
+      cache:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
   cache:
     image: redis
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+  migrate:
+    image: example/migrate:1
 ```
+
+`depends_on: [cache]` is shorthand for `service_started`: Docker has accepted
+the dependency’s start, but the application may not be ready.
+`service_healthy` requires Docker to report `healthy` using a service or image
+probe and fails if the dependency is unhealthy, has no probe, or exits.
+`service_completed_successfully` waits for the dependency to exit with code
+zero. A later `up()` can start an exited job again; use an idempotent migration.
+
+`up()` checks readiness before **starting** a dependent; it may already have
+created its container. The defaults are 120 seconds per readiness wait and a
+200 ms polling interval. Set `ExecutionOptions.dependency_timeout` and
+`.dependency_poll_interval` to tune them. A required readiness failure goes
+through normal rollback. `Report.dependency_failure` names both services and
+the error. With `required: false`, an absent or unready dependency is recorded
+in `Report.dependency_warnings` instead. This does not suppress errors creating
+or starting a service in the project, or unexpected daemon errors.
+
+`restart: true` on a dependency edge restarts a reused dependent after `up()`
+explicitly replaces or restarts its dependency and the condition is satisfied.
+It does not react to autonomous Docker restarts. Rollback restores replaced
+containers but cannot undo a restart already performed on a reused container.
+
+Unknown required, duplicate, self-referencing, and cyclic dependencies fail
+validation. When constructing a `compose.Service` in Zig, use dependency
+records such as `.depends_on = &.{.{ .service = "cache" }}`.
 
 Use `Executor.downProject(project, options)` to remove dependents before
 their dependencies while preserving volumes. `Executor.downWithVolumes()`

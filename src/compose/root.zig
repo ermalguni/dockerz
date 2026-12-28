@@ -8,6 +8,8 @@ const execution = @import("execution/root.zig");
 pub const Project = model.Project;
 pub const LoadedProject = model.LoadedProject;
 pub const Service = model.Service;
+pub const Dependency = model.Dependency;
+pub const Healthcheck = model.Healthcheck;
 pub const RestartPolicy = model.RestartPolicy;
 pub const Port = model.Port;
 pub const Volume = model.Volume;
@@ -34,6 +36,7 @@ pub const ExecutionOptions = execution.Options;
 pub const ImagePullPolicy = @import("execution/options.zig").ImagePullPolicy;
 pub const Report = execution.Report;
 pub const CleanupError = execution.CleanupError;
+pub const DependencyIssue = @import("execution/report.zig").DependencyIssue;
 pub const ReplacementRecovery = @import("execution/report.zig").ReplacementRecovery;
 
 test "Compose dotenv values reach the project without a second expansion pass" {

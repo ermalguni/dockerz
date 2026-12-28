@@ -305,7 +305,10 @@ test "Compose depends_on normalizes short and long forward references" {
     defer loaded.deinit();
 
     const services = loaded.value.services;
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"db"}), services[0].depends_on);
+    try std.testing.expectEqualDeep(
+        @as([]const model.Dependency, &.{.{ .service = "db" }}),
+        services[0].depends_on,
+    );
     try std.testing.expectEqualDeep(services[0].depends_on, services[1].depends_on);
     try std.testing.expectEqual(@as(usize, 0), services[2].depends_on.len);
 }
@@ -364,7 +367,7 @@ test "Compose depends_on rejects invalid graphs during loading" {
     }
 }
 
-test "Compose depends_on rejects unsupported options and malformed declarations" {
+test "Compose depends_on rejects unsupported conditions and malformed declarations" {
     const prefix =
         \\name: demo
         \\services:
@@ -379,10 +382,7 @@ test "Compose depends_on rejects unsupported options and malformed declarations"
     for ([_]struct { suffix: []const u8, expected: anyerror }{
         .{ .suffix = "    depends_on: db\n", .expected = error.InvalidDependsOn },
         .{ .suffix = dependency ++ "        required: true\n", .expected = error.MissingDependencyCondition },
-        .{ .suffix = dependency ++ "        condition: service_healthy\n", .expected = error.UnsupportedDependencyCondition },
-        .{ .suffix = dependency ++ "        condition: service_completed_successfully\n", .expected = error.UnsupportedDependencyCondition },
-        .{ .suffix = dependency ++ started ++ "        required: false\n", .expected = error.UnsupportedOptionalDependency },
-        .{ .suffix = dependency ++ started ++ "        restart: true\n", .expected = error.UnsupportedDependencyRestart },
+        .{ .suffix = dependency ++ "        condition: service_ready\n", .expected = error.UnsupportedDependencyCondition },
         .{ .suffix = dependency ++ started ++ "        required: maybe\n", .expected = error.ExpectedBoolean },
         .{ .suffix = dependency ++ started ++ "        typo: false\n", .expected = error.UnsupportedComposeField },
     }) |case| {
@@ -391,6 +391,108 @@ test "Compose depends_on rejects unsupported options and malformed declarations"
         defer allocator.free(source);
         try std.testing.expectError(case.expected, load(allocator, source, .{}));
     }
+}
+
+test "Compose healthcheck normalizes commands, timing, and inheritance" {
+    const allocator = std.testing.allocator;
+    var loaded = try load(allocator,
+        \\name: demo
+        \\services:
+        \\  shell:
+        \\    image: alpine
+        \\    healthcheck:
+        \\      test: "test -f /tmp/ready"
+        \\      interval: 1m2.5s
+        \\      timeout: .5s
+        \\      retries: 3
+        \\      start_period: 2s500ms
+        \\      start_interval: 100ms
+        \\      x-comment: "${UNSET}"
+        \\  exec:
+        \\    image: alpine
+        \\    healthcheck:
+        \\      test: [CMD, test, -f, /ready]
+        \\  disabled:
+        \\    image: alpine
+        \\    healthcheck:
+        \\      disable: true
+        \\  none:
+        \\    image: alpine
+        \\    healthcheck:
+        \\      test: [NONE]
+        \\  inherited:
+        \\    image: alpine
+        \\    healthcheck:
+        \\      interval: 2s
+        \\  empty:
+        \\    image: alpine
+        \\    healthcheck: {}
+    , .{ .interpolation = .{} });
+    defer loaded.deinit();
+    const services = loaded.value.services;
+    try std.testing.expectEqualDeep(model.Healthcheck{
+        .test_command = &.{ "CMD-SHELL", "test -f /tmp/ready" },
+        .interval_ns = 62_500_000_000,
+        .timeout_ns = 500_000_000,
+        .retries = 3,
+        .start_period_ns = 2_500_000_000,
+        .start_interval_ns = 100_000_000,
+    }, services[0].healthcheck.?);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "CMD", "test", "-f", "/ready" }),
+        services[1].healthcheck.?.test_command.?,
+    );
+    try std.testing.expectEqualDeep(services[2].healthcheck, services[3].healthcheck);
+    try std.testing.expectEqualDeep(model.Healthcheck{ .interval_ns = 2_000_000_000 }, services[4].healthcheck.?);
+    try std.testing.expectEqual(null, services[5].healthcheck);
+}
+
+test "Compose healthcheck rejects invalid probe commands and timings before deployment" {
+    const allocator = std.testing.allocator;
+    const prefix = "name: demo\nservices:\n  web:\n    image: alpine\n    healthcheck:\n";
+    for ([_]struct { suffix: []const u8, expected: anyerror }{
+        .{ .suffix = "      test: [CMD]\n", .expected = error.InvalidHealthcheckTest },
+        .{ .suffix = "      test: [CMD-SHELL, a, b]\n", .expected = error.InvalidHealthcheckTest },
+        .{ .suffix = "      test: [NONE, a]\n", .expected = error.InvalidHealthcheckTest },
+        .{ .suffix = "      interval: -1s\n", .expected = error.InvalidHealthcheckDuration },
+        .{ .suffix = "      timeout: 999us\n", .expected = error.InvalidHealthcheckDuration },
+        .{ .suffix = "      start_period: 99999999999h\n", .expected = error.InvalidHealthcheckDuration },
+        .{ .suffix = "      retries: -1\n", .expected = error.InvalidHealthcheckRetries },
+    }) |case| {
+        const source = try std.mem.concat(allocator, u8, &.{ prefix, case.suffix });
+        defer allocator.free(source);
+        try std.testing.expectError(case.expected, load(allocator, source, .{}));
+    }
+}
+
+test "Compose depends_on validates optional edges and still orders present services" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: alpine
+        \\    depends_on:
+        \\      missing:
+        \\        condition: service_healthy
+        \\        required: false
+        \\      db:
+        \\        condition: service_completed_successfully
+        \\        required: false
+        \\        restart: true
+        \\  db:
+        \\    image: alpine
+    ;
+    var loaded = try load(allocator, source, .{});
+    defer loaded.deinit();
+    const order = (try loaded.value.validateAndOrderServices(allocator)).?;
+    defer allocator.free(order);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, order);
+    try std.testing.expectError(error.ServiceDependencyCycle, load(
+        allocator,
+        source ++ "\n    depends_on: [web]",
+        .{},
+    ));
 }
 
 test "Compose external network preserves explicit and implicit names" {

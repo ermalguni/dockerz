@@ -35,6 +35,24 @@ pub fn digest(a: Allocator, value: anytype) ![]const u8 {
     });
 }
 
+pub fn configureHealthcheck(value: ?composeModel.Healthcheck) ?dockerApiModel.HealthConfig {
+    const health = value orelse return null;
+    if (health.isEmpty()) return null;
+
+    return .{
+        .Test = health.test_command,
+        .Interval = inheritIfZero(health.interval_ns),
+        .Timeout = inheritIfZero(health.timeout_ns),
+        .Retries = inheritIfZero(health.retries),
+        .StartPeriod = inheritIfZero(health.start_period_ns),
+        .StartInterval = inheritIfZero(health.start_interval_ns),
+    };
+}
+
+fn inheritIfZero(value: i64) ?i64 {
+    return if (value == 0) null else value;
+}
+
 const EngineRestartPolicy = struct {
     name: []const u8,
     maximum_retry_count: u32 = 0,

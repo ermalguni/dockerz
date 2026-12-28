@@ -9,6 +9,7 @@ const ownership = @import("ownership.zig");
 const configuration = @import("configuration.zig");
 const volumes = @import("volumes.zig");
 const containers = @import("../../engine/containers/root.zig");
+const readiness = @import("readiness.zig");
 
 const Value = std.json.Value;
 
@@ -32,6 +33,7 @@ const ServicePlan = struct {
     },
     request: containers.ContainerCreateRequest,
     network_donor: ?usize,
+    change: enum { none, created, updated } = .none,
 };
 
 const Replacement = struct {
@@ -72,6 +74,25 @@ fn apply(
 ) !void {
     const service_order = try project.validateAndOrderServices(client.allocator);
     defer if (service_order) |order| client.allocator.free(order);
+
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_name.deinit(client.allocator);
+    for (project.services, 0..) |service, index| {
+        if (service_order != null) try by_name.put(client.allocator, service.name, index);
+        if (service.healthcheck) |health| {
+            if (health.start_interval_ns != 0) {
+                const version = client.negotiated_version orelse return error.ApiVersionNotNegotiated;
+                if (version.order(.{ .major = 1, .minor = 44 }) == .lt)
+                    return error.HealthcheckStartIntervalUnsupported;
+            }
+        }
+        for (service.depends_on) |dependency| {
+            if (dependency.condition == .service_started) continue;
+            if (options.dependency_timeout.nanoseconds <= 0 or
+                options.dependency_poll_interval.nanoseconds <= 0)
+                return error.InvalidDependencyTiming;
+        }
+    }
 
     const a = report.arena.allocator();
     // Resolve external donors before image pulls or project resource mutations.
@@ -169,7 +190,7 @@ fn apply(
         const env = try environment(a, service.environment);
         const attachments = try canonicalAttachments(a, service, project.networks);
         const donor: ?usize = if (service.network_mode) |mode| switch (mode) {
-            .service => |name| serviceIndex(project.services, name),
+            .service => |name| by_name.get(name).?,
             else => null,
         } else null;
         const network_mode: ?[]const u8 = if (service.network_mode) |mode| switch (mode) {
@@ -182,6 +203,7 @@ fn apply(
         } else attachments[0].name;
 
         const restart = configuration.restartPolicy(service.restart);
+        const healthcheck = configuration.configureHealthcheck(service.healthcheck);
         const ports = try configuration.canonicalPorts(a, service.ports);
         const mounts = try configuration.configureMounts(a, service.mounts, project.volumes);
         const identity = .{
@@ -195,7 +217,15 @@ fn apply(
         };
         // Keep existing hashes for attached services; hash explicit mode declarations,
         // not daemon IDs, so reference drift is detected independently at inspect time.
-        const hash = if (service.network_mode) |mode|
+        const hash = if (healthcheck) |health|
+            try digest(a, identity ++ .{.{
+                .healthcheck = health,
+                .network_mode = service.network_mode,
+                .mounts = mounts,
+                .ports = ports,
+                .restart = restart,
+            }})
+        else if (service.network_mode) |mode|
             try digest(a, identity ++ .{.{
                 .network_mode = mode,
                 .mounts = mounts,
@@ -238,6 +268,7 @@ fn apply(
                     .Image = image,
                     .Cmd = service.command,
                     .Env = env,
+                    .Healthcheck = healthcheck,
                     .ExposedPorts = exposed_ports,
                     .Labels = try setLabels(
                         labels,
@@ -412,14 +443,45 @@ fn apply(
             );
 
             report.created_containers.appendAssumeCapacity(created);
-            if (replacement) |entry| entry.backup.uncertain = .none;
+            if (replacement) |entry| {
+                entry.backup.uncertain = .none;
+            }
+            plan.change = if (replacement != null) .updated else .created;
             plan.action = .{ .reuse = created.value.Id };
         }
     }
 
+    const engine = client.containers();
     for (0..services.len) |position| {
         const index = if (service_order) |order| order[position] else position;
-        try client.containers().start(services[index].action.reuse, .{});
+        const service = &project.services[index];
+        const plan = &services[index];
+        var restart = false;
+        for (service.depends_on) |dependency| {
+            const target = if (by_name.get(dependency.service)) |found| &services[found] else null;
+            const result: anyerror!void = if (target) |prerequisite|
+                readiness.wait(engine, prerequisite.action.reuse, dependency.condition, options)
+            else
+                error.DependencyMissing;
+            result catch |err| {
+                const fatal = dependency.required or !readiness.isUnavailable(err);
+                try report.recordDependency(service.name, dependency.service, err, fatal);
+                if (fatal) return err;
+                continue;
+            };
+            if (dependency.restart and target.?.change == .updated) restart = true;
+        }
+
+        if (restart and plan.change == .none) {
+            try engine.restart(plan.action.reuse, .{
+                .signal = options.stop.signal,
+                .timeout_seconds = options.stop.timeout_signal,
+                .timeout = options.stop.timeout,
+            });
+            plan.change = .updated;
+        } else {
+            try engine.start(plan.action.reuse, .{});
+        }
     }
 
     // Delete dependent backups first so Docker can release their donors.
@@ -468,13 +530,6 @@ fn resolveExternalNetworkModes(
         entry.value_ptr.* = try configuration.containerNetworkMode(a, id);
     }
     return modes;
-}
-
-fn serviceIndex(services: []const composeModel.Service, name: []const u8) usize {
-    for (services, 0..) |service, index| {
-        if (eq(service.name, name)) return index;
-    }
-    unreachable; // The project dependency graph was validated before planning.
 }
 
 fn recordRecovery(report: *Report, name: []const u8, id: []const u8) void {

@@ -439,6 +439,14 @@ pub const Containers = struct {
     }
 
     pub fn get(self: Containers, name_or_id: []const u8) !std.json.Parsed(models.ContainerInspectResponse) {
+        return self.getWithTimeout(name_or_id, Client.RequestOptions.default_timeout);
+    }
+
+    pub fn getWithTimeout(
+        self: Containers,
+        name_or_id: []const u8,
+        timeout: std.Io.Timeout,
+    ) !std.json.Parsed(models.ContainerInspectResponse) {
         var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
@@ -456,6 +464,7 @@ pub const Containers = struct {
         return self.scope.getJson(models.ContainerInspectResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
+            .timeout = timeout,
         });
     }
 

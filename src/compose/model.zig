@@ -79,6 +79,58 @@ pub const NetworkMode = union(enum) {
     container: []const u8,
 };
 
+pub const Dependency = struct {
+    service: []const u8,
+    condition: Condition = .service_started,
+    required: bool = true,
+    restart: bool = false,
+
+    pub const Condition = enum {
+        service_started,
+        service_healthy,
+        service_completed_successfully,
+    };
+};
+
+pub const Healthcheck = struct {
+    /// Docker's test vector: NONE, CMD with arguments, or CMD-SHELL with one command.
+    /// Null inherits the image's test.
+    test_command: ?[]const []const u8 = null,
+    interval_ns: i64 = 0,
+    timeout_ns: i64 = 0,
+    retries: u32 = 0,
+    start_period_ns: i64 = 0,
+    start_interval_ns: i64 = 0,
+
+    pub fn isEmpty(self: Healthcheck) bool {
+        return self.test_command == null and self.interval_ns == 0 and self.timeout_ns == 0 and
+            self.retries == 0 and self.start_period_ns == 0 and self.start_interval_ns == 0;
+    }
+
+    pub fn validate(self: Healthcheck) !void {
+        if (self.test_command) |args| {
+            if (args.len == 0) return error.InvalidHealthcheckTest;
+            const kind = args[0];
+            const valid = if (std.mem.eql(u8, kind, "NONE"))
+                args.len == 1
+            else if (std.mem.eql(u8, kind, "CMD"))
+                args.len >= 2 and args[1].len != 0
+            else if (std.mem.eql(u8, kind, "CMD-SHELL"))
+                args.len == 2 and std.mem.trim(u8, args[1], " \t\r\n").len != 0
+            else
+                false;
+            if (!valid) return error.InvalidHealthcheckTest;
+            for (args) |argument| {
+                if (std.mem.findScalar(u8, argument, 0) != null)
+                    return error.InvalidHealthcheckTest;
+            }
+        }
+        for ([_]i64{ self.interval_ns, self.timeout_ns, self.start_period_ns, self.start_interval_ns }) |ns| {
+            if (ns != 0 and ns < std.time.ns_per_ms) return error.InvalidHealthcheckDuration;
+        }
+    }
+};
+
 pub const Service = struct {
     name: []const u8,
     image: []const u8,
@@ -90,7 +142,8 @@ pub const Service = struct {
     restart: RestartPolicy = .no,
     ports: []const Port = &.{},
     mounts: []const Mount = &.{},
-    depends_on: []const []const u8 = &.{},
+    healthcheck: ?Healthcheck = null,
+    depends_on: []const Dependency = &.{},
 };
 
 pub const ManagedNetwork = struct {
@@ -195,6 +248,8 @@ pub const Project = struct {
                     if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidCommand;
                 }
             }
+
+            if (service.healthcheck) |healthcheck| try healthcheck.validate();
 
             for (service.environment, 0..) |env, i| {
                 if (env.name.len == 0 or
@@ -335,13 +390,21 @@ fn orderServices(services: []const Service, scratch: std.mem.Allocator) !?[]usiz
     while (dependent != 0) {
         dependent -= 1;
         const service = &services[dependent];
-        nodes[dependent].remaining = service.depends_on.len;
-        for (service.depends_on) |name| {
-            const dependency = by_name.get(name) orelse return error.UnknownServiceDependency;
+        for (service.depends_on, 0..) |spec, index| {
+            if (!isValidName(spec.service)) return error.InvalidServiceDependency;
+            const dependency = by_name.get(spec.service) orelse {
+                if (spec.required) return error.UnknownServiceDependency;
+                for (service.depends_on[0..index]) |previous| {
+                    if (std.mem.eql(u8, previous.service, spec.service))
+                        return error.DuplicateServiceDependency;
+                }
+                continue;
+            };
             if (dependency == dependent) return error.SelfServiceDependency;
             const node = &nodes[dependency];
             if (node.seen_from == dependent) return error.DuplicateServiceDependency;
             node.addEdge(edges, &edge_index, dependent);
+            nodes[dependent].remaining += 1;
         }
         if (service.network_mode) |mode| {
             if (mode == .service) {

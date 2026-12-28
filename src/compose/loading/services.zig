@@ -3,6 +3,7 @@ const Yaml = @import("yaml").Yaml;
 const model = @import("../model.zig");
 const interpolation = @import("interpolation.zig");
 const ports = @import("ports.zig");
+const healthcheck = @import("healthcheck.zig");
 const volumes = @import("volumes.zig");
 
 const scalar = @import("yaml.zig").scalar;
@@ -94,6 +95,7 @@ pub fn parseService(
             "restart",
             "ports",
             "volumes",
+            "healthcheck",
             "depends_on",
         },
     );
@@ -133,6 +135,7 @@ pub fn parseService(
             try volumes.parseMounts(allocator, v, mount_options)
         else
             &.{},
+        .healthcheck = if (map.get("healthcheck")) |v| try healthcheck.parse(allocator, v) else null,
         .depends_on = if (map.get("depends_on")) |v|
             try parseDependencies(allocator, v)
         else
@@ -154,32 +157,34 @@ fn parseNetworkMode(allocator: std.mem.Allocator, value: Yaml.Value) !model.Netw
     return error.InvalidNetworkMode;
 }
 
-fn parseDependencies(allocator: std.mem.Allocator, value: Yaml.Value) ![]const []const u8 {
-    if (value.asList() != null) return parseStrings(allocator, value);
+fn parseDependencies(allocator: std.mem.Allocator, value: Yaml.Value) ![]const model.Dependency {
+    if (value.asList()) |list| {
+        const result = try allocator.alloc(model.Dependency, list.len);
+        for (list, result) |item, *dependency| {
+            dependency.* = .{ .service = try allocator.dupe(u8, try scalar(item)) };
+        }
+        return result;
+    }
 
     const dependencies = value.asMap() orelse return error.InvalidDependsOn;
-    const names = try allocator.alloc([]const u8, dependencies.count());
+    const result = try allocator.alloc(model.Dependency, dependencies.count());
     var iterator = dependencies.iterator();
-    var index: usize = 0;
-    while (iterator.next()) |entry| : (index += 1) {
+    for (result) |*dependency| {
+        const entry = iterator.next().?;
         const options = entry.value_ptr.asMap() orelse return error.InvalidDependsOn;
         try checkFields(options, &.{ "condition", "required", "restart" });
 
         const condition = try scalar(options.get("condition") orelse
             return error.MissingDependencyCondition);
-        if (!std.mem.eql(u8, condition, "service_started"))
-            return error.UnsupportedDependencyCondition;
-
-        if (options.get("required")) |required| {
-            if (!(try boolean(required))) return error.UnsupportedOptionalDependency;
-        }
-        if (options.get("restart")) |restart| {
-            if (try boolean(restart)) return error.UnsupportedDependencyRestart;
-        }
-
-        names[index] = try allocator.dupe(u8, entry.key_ptr.*);
+        dependency.* = .{
+            .service = try allocator.dupe(u8, entry.key_ptr.*),
+            .condition = std.meta.stringToEnum(model.Dependency.Condition, condition) orelse
+                return error.UnsupportedDependencyCondition,
+            .required = if (options.get("required")) |field| try boolean(field) else true,
+            .restart = if (options.get("restart")) |field| try boolean(field) else false,
+        };
     }
-    return names;
+    return result;
 }
 
 fn parseRestart(value: Yaml.Value) !model.RestartPolicy {

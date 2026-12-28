@@ -15,10 +15,21 @@ pub const ReplacementRecovery = struct {
     backup_id: []const u8,
 };
 
+/// Service names are owned by the report.
+pub const DependencyIssue = struct {
+    service: []const u8,
+    dependency: []const u8,
+    err: anyerror,
+};
+
 pub const Report = struct {
     arena: std.heap.ArenaAllocator,
     failure: ?anyerror = null,
     cleanup_errors: std.ArrayList(CleanupError) = .empty,
+    /// The dependency check that prevented up from starting a service.
+    dependency_failure: ?DependencyIssue = null,
+    /// Optional dependencies that did not satisfy their conditions during up.
+    dependency_warnings: std.ArrayList(DependencyIssue) = .empty,
     /// Retained originals that could not safely be restored or removed.
     replacement_recovery: std.ArrayList(ReplacementRecovery) = .empty,
 
@@ -33,6 +44,26 @@ pub const Report = struct {
 
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    pub fn recordDependency(
+        self: *Report,
+        service: []const u8,
+        dependency: []const u8,
+        err: anyerror,
+        fatal: bool,
+    ) !void {
+        const allocator = self.arena.allocator();
+        const issue: DependencyIssue = .{
+            .service = try allocator.dupe(u8, service),
+            .dependency = try allocator.dupe(u8, dependency),
+            .err = err,
+        };
+        if (fatal) {
+            self.dependency_failure = issue;
+        } else {
+            try self.dependency_warnings.append(allocator, issue);
+        }
     }
 
     pub fn record(self: *Report, issue: CleanupError) void {

@@ -82,13 +82,12 @@ pub const Client = struct {
         registry_auth: ?[]const u8 = null,
         stream: bool = false,
         upgrade_tcp: bool = false,
-        timeout: std.Io.Timeout = .{
-            .duration = .{
-                .raw = .fromSeconds(3),
-                .clock = .awake,
-            },
-        },
+        timeout: std.Io.Timeout = default_timeout,
         registry_config: ?[]const u8 = null,
+
+        pub const default_timeout: std.Io.Timeout = .{
+            .duration = .{ .raw = .fromSeconds(3), .clock = .awake },
+        };
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: ClientConfig) !Client {

@@ -24,6 +24,7 @@ const WireMount = struct {
 };
 
 const WireConfig = struct {
+    healthcheck: ?@import("../../engine/generated/models.zig").HealthConfig = null,
     restart: ?WirePolicy = null,
     ports: []const PublishedPort = &.{},
     mounts: ?[]const WireMount = null,
@@ -56,6 +57,7 @@ const Response = struct {
     status: std.http.Status = .ok,
     create: ?CreateCheck = null,
     volume: ?VolumeCheck = null,
+    delay: ?std.Io.Duration = null,
 };
 
 const preflight = [_]Response{
@@ -87,6 +89,10 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
         var request = try server.receiveHead();
         try std.testing.expectEqual(response.method, request.head.method);
         try std.testing.expectEqualStrings(response.target, request.head.target);
+        if (response.delay) |delay| {
+            try io.sleep(delay, .awake);
+            continue;
+        }
         if (response.create) |check| {
             var buffer: [1024]u8 = undefined;
             const body = try request.readerExpectContinue(&buffer);
@@ -95,6 +101,7 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             defer allocator.free(bytes);
             const CreateRequest = struct {
                 Image: []const u8,
+                Healthcheck: ?@import("../../engine/generated/models.zig").HealthConfig = null,
                 ExposedPorts: ?std.json.ArrayHashMap(std.json.Value) = null,
                 NetworkingConfig: ?std.json.Value = null,
                 HostConfig: struct {
@@ -114,6 +121,7 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
                 try std.testing.expectEqualStrings(mode, parsed.value.HostConfig.NetworkMode);
                 try std.testing.expect(parsed.value.NetworkingConfig == null);
             }
+            try std.testing.expectEqualDeep(check.config.healthcheck, parsed.value.Healthcheck);
             try std.testing.expectEqualDeep(check.config.restart, parsed.value.HostConfig.RestartPolicy);
             try std.testing.expectEqualDeep(check.config.mounts, parsed.value.HostConfig.Mounts);
             if (check.config.ports.len == 0) {
@@ -171,6 +179,8 @@ const Expected = struct {
     cleanup: []const execution.CleanupError = &.{},
     ensured: []const []const u8 = &.{},
     recovery: []const @import("report.zig").ReplacementRecovery = &.{},
+    dependency_failure: ?@import("report.zig").DependencyIssue = null,
+    dependency_warnings: []const @import("report.zig").DependencyIssue = &.{},
 };
 
 const Operation = enum { up, down, down_project, down_with_volumes };
@@ -210,6 +220,8 @@ fn run(
     try std.testing.expectEqualDeep(expected.cleanup, report.cleanup_errors.items);
     try std.testing.expectEqualDeep(expected.ensured, report.ensured_volumes.items);
     try std.testing.expectEqualDeep(expected.recovery, report.replacement_recovery.items);
+    try std.testing.expectEqualDeep(expected.dependency_failure, report.dependency_failure);
+    try std.testing.expectEqualDeep(expected.dependency_warnings, report.dependency_warnings.items);
     try task.await(io);
 }
 
@@ -358,13 +370,13 @@ test "Compose depends_on rejects a programmatic cycle before contacting Docker" 
                 .name = "web",
                 .image = "alpine",
                 .networks = &.{.{ .network_index = 0 }},
-                .depends_on = &.{"db"},
+                .depends_on = &.{.{ .service = "db" }},
             },
             .{
                 .name = "db",
                 .image = "alpine",
                 .networks = &.{.{ .network_index = 0 }},
-                .depends_on = &.{"web"},
+                .depends_on = &.{.{ .service = "web" }},
             },
         },
         .networks = shared_networks,
@@ -381,7 +393,7 @@ const dependent_project: model.Project = .{
             .name = "web",
             .image = "alpine",
             .networks = &.{.{ .network_index = 0 }},
-            .depends_on = &.{"db"},
+            .depends_on = &.{.{ .service = "db" }},
         },
         .{ .name = "db", .image = "alpine", .networks = &.{.{ .network_index = 0 }} },
     },
@@ -655,6 +667,199 @@ test "Compose depends_on from YAML creates and starts dependencies first and blo
     }), .{ .failure = error.UnexpectedHttpStatus });
 }
 
+const readiness_preflight = preflight ++ [_]Response{
+    .{ .target = "/v1.55/containers/demo-db-1/json", .status = .not_found },
+    .{ .target = "/v1.55/containers/demo-web-1/json", .status = .not_found },
+};
+
+fn dbState(body: []const u8) Response {
+    return .{ .target = "/v1.55/containers/db-1/json", .body = body };
+}
+
+fn readinessProject(
+    service_storage: *[2]model.Service,
+    dependencies: []const model.Dependency,
+) model.Project {
+    service_storage.* = dependent_project.services[0..2].*;
+    service_storage[0].depends_on = dependencies;
+    var project = dependent_project;
+    project.services = service_storage;
+    return project;
+}
+
+test "Compose readiness sends the Docker healthcheck and waits through starting" {
+    var loaded = try @import("../loading/root.zig").load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  web:
+        \\    image: alpine
+        \\    depends_on:
+        \\      db:
+        \\        condition: service_healthy
+        \\  db:
+        \\    image: alpine
+        \\    healthcheck:
+        \\      test: [CMD, test, -f, /ready]
+        \\      interval: 1.5s
+        \\      timeout: 500ms
+        \\      retries: 4
+        \\      start_period: 2s
+        \\      start_interval: 100ms
+        \\networks:
+        \\  default:
+        \\    name: shared
+        \\    external: true
+    , .{});
+    defer loaded.deinit();
+
+    var create = dependencyCreate("db");
+    create.create = .{ .config = .{ .healthcheck = .{
+        .Test = &.{ "CMD", "test", "-f", "/ready" },
+        .Interval = 1_500_000_000,
+        .Timeout = 500_000_000,
+        .Retries = 4,
+        .StartPeriod = 2_000_000_000,
+        .StartInterval = 100_000_000,
+    } } };
+    try run(.up, loaded.value, .{ .dependency_poll_interval = .fromMilliseconds(1) }, &(readiness_preflight ++ [_]Response{
+        create,
+        dependencyCreate("web"),
+        dependencyStart("db-1", .no_content),
+        dbState("{\"State\":{\"Running\":true,\"Health\":{\"Status\":\"starting\"}}}"),
+        dbState("{\"State\":{\"Running\":true,\"Health\":{\"Status\":\"healthy\"}}}"),
+        dependencyStart("web-1", .no_content),
+    }), .{});
+}
+
+const readiness_started = readiness_preflight ++ [_]Response{
+    dependencyCreate("db"),
+    dependencyCreate("web"),
+    dependencyStart("db-1", .no_content),
+};
+const readiness_cleanup = dependencyCleanup("web-1") ++ dependencyCleanup("db-1");
+
+fn dependencyFailure(err: anyerror) Expected {
+    return .{
+        .failure = err,
+        .dependency_failure = .{ .service = "web", .dependency = "db", .err = err },
+    };
+}
+
+test "Compose readiness reports failed health and completion without starting dependents" {
+    for ([_]struct { condition: model.Dependency.Condition, body: []const u8, err: anyerror }{
+        .{
+            .condition = .service_healthy,
+            .body = "{\"State\":{\"Running\":true,\"Health\":{\"Status\":\"unhealthy\"}}}",
+            .err = error.DependencyUnhealthy,
+        },
+        .{
+            .condition = .service_healthy,
+            .body = "{\"State\":{\"Running\":true}}",
+            .err = error.DependencyHasNoHealthcheck,
+        },
+        .{
+            .condition = .service_healthy,
+            .body = "{\"State\":{\"Running\":false,\"Status\":\"exited\",\"ExitCode\":0}}",
+            .err = error.DependencyExited,
+        },
+        .{
+            .condition = .service_completed_successfully,
+            .body = "{\"State\":{\"Running\":false,\"Status\":\"exited\",\"ExitCode\":2}}",
+            .err = error.DependencyFailed,
+        },
+    }) |case| {
+        var services: [2]model.Service = undefined;
+        const project = readinessProject(&services, &.{.{
+            .service = "db",
+            .condition = case.condition,
+        }});
+        const responses = readiness_started ++ [_]Response{dbState(case.body)} ++ readiness_cleanup;
+        try run(.up, project, .{}, &responses, dependencyFailure(case.err));
+    }
+}
+
+test "Compose readiness starts a dependent only after its job exits successfully" {
+    var services: [2]model.Service = undefined;
+    const project = readinessProject(&services, &.{.{
+        .service = "db",
+        .condition = .service_completed_successfully,
+    }});
+    try run(.up, project, .{ .dependency_poll_interval = .fromMilliseconds(1) }, &(readiness_started ++ [_]Response{
+        dbState("{\"State\":{\"Running\":true,\"Status\":\"running\",\"ExitCode\":0}}"),
+        dbState("{\"State\":{\"Running\":true,\"Restarting\":true,\"ExitCode\":1}}"),
+        dbState("{\"State\":{\"Running\":false,\"Status\":\"created\",\"ExitCode\":0}}"),
+        dbState("{\"State\":{\"Running\":false,\"Status\":\"exited\",\"ExitCode\":0}}"),
+        dependencyStart("web-1", .no_content),
+    }), .{});
+}
+
+test "Compose readiness enforces its deadline while polling or waiting on the daemon" {
+    var services: [2]model.Service = undefined;
+    const project = readinessProject(&services, &.{.{
+        .service = "db",
+        .condition = .service_healthy,
+    }});
+    const options: execution.Options = .{
+        .dependency_timeout = .fromMilliseconds(100),
+        .dependency_poll_interval = .fromSeconds(1),
+    };
+    const probes = [_]Response{
+        dbState("{\"State\":{\"Running\":true,\"Health\":{\"Status\":\"starting\"}}}"),
+        .{ .target = "/v1.55/containers/db-1/json", .delay = .fromMilliseconds(250) },
+    };
+    for (probes) |probe| {
+        try run(.up, project, options, &(readiness_started ++ [_]Response{probe} ++ readiness_cleanup), dependencyFailure(error.DependencyReadinessTimeout));
+    }
+}
+
+test "Compose readiness warns for missing or unhealthy optional dependencies" {
+    var services: [2]model.Service = undefined;
+    const project = readinessProject(&services, &.{
+        .{ .service = "absent", .required = false },
+        .{ .service = "db", .condition = .service_healthy, .required = false },
+    });
+    try run(.up, project, .{}, &(readiness_started ++ [_]Response{
+        dbState("{\"State\":{\"Running\":true,\"Health\":{\"Status\":\"unhealthy\"}}}"),
+        dependencyStart("web-1", .no_content),
+    }), .{ .dependency_warnings = &.{
+        .{ .service = "web", .dependency = "absent", .err = error.DependencyMissing },
+        .{ .service = "web", .dependency = "db", .err = error.DependencyUnhealthy },
+    } });
+}
+
+test "Compose healthcheck drift requires opt-in replacement and start_interval needs API 1.44" {
+    const allocator = std.testing.allocator;
+    const label = try createContainer(.{}, .{});
+    const body = try inspectJob(allocator, &label, null);
+    defer allocator.free(body);
+    const project: model.Project = .{
+        .name = "demo",
+        .networks = shared_networks,
+        .services = &.{.{
+            .name = "job",
+            .image = "alpine",
+            .networks = &.{.{ .network_index = 0 }},
+            .healthcheck = .{ .start_interval_ns = 1_000_000, .test_command = &.{"NONE"} },
+        }},
+    };
+    try run(.up, project, .{}, &(preflight ++ [_]Response{
+        .{ .target = container_inspect, .body = body },
+    }), .{ .failure = error.ConfigurationChanged });
+
+    var client = try Client.init(allocator, std.testing.io, .{
+        .transport = .{ .unix = "/dev/null/dockerz.sock" },
+        .api_version = .{ .exact = .{ .major = 1, .minor = 43 } },
+    });
+    defer client.deinit();
+    const executor: Executor = .{ .client = &client };
+    var report = executor.up(project, .{});
+    defer report.deinit();
+    try std.testing.expectEqual(
+        @as(?anyerror, error.HealthcheckStartIntervalUnsupported),
+        report.failure,
+    );
+}
+
 fn dependencyReplacementInspect(comptime service: []const u8) [2]Response {
     const target = "/v1.55/containers/demo-" ++ service;
     return .{
@@ -708,6 +913,59 @@ test "Compose depends_on reuses a container when only its dependencies change" {
         start,
     };
     try run(.up, project, .{}, &responses, .{});
+}
+
+test "Compose depends_on restarts a reused dependent only after an explicit replacement" {
+    const allocator = std.testing.allocator;
+    const label = try createContainer(.{}, .{});
+    const body = try inspectJob(allocator, &label, null);
+    defer allocator.free(body);
+    var services: [2]model.Service = undefined;
+    const project = readinessProject(&services, &.{.{ .service = "db", .restart = true }});
+    services[0].name = "job";
+    const job_backup: Response = .{
+        .target = "/v1.55/containers/demo-job-1-dockerz-rollback/json",
+        .status = .not_found,
+    };
+    const inspect_job: Response = .{ .target = container_inspect, .body = body };
+    const options: execution.Options = .{ .container_replacement = .on_config_change };
+
+    try run(.up, project, options, &(preflight ++ dependencyReplacementInspect("db") ++
+        [_]Response{ job_backup, inspect_job } ++ dependencyReplace("db") ++ [_]Response{
+        dependencyStart("db-1", .no_content),
+        .{ .target = "/v1.55/containers/job-1/restart", .method = .POST, .status = .no_content },
+        .{ .target = "/v1.55/containers/old-db", .method = .DELETE, .status = .no_content },
+    }), .{});
+
+    try run(.up, project, options, &(preflight ++ [_]Response{
+        .{ .target = "/v1.55/containers/demo-db-1-dockerz-rollback/json", .status = .not_found },
+        .{ .target = "/v1.55/containers/demo-db-1/json", .status = .not_found },
+        job_backup,
+        inspect_job,
+        dependencyCreate("db"),
+        dependencyStart("db-1", .no_content),
+        start,
+    }), .{});
+}
+
+test "Compose readiness preserves replacement backups until a required probe passes" {
+    var services: [2]model.Service = undefined;
+    const project = readinessProject(&services, &.{.{
+        .service = "db",
+        .condition = .service_healthy,
+    }});
+    const responses = preflight ++
+        dependencyReplacementInspect("db") ++ dependencyReplacementInspect("web") ++
+        dependencyReplace("db") ++ dependencyReplace("web") ++ [_]Response{
+        dependencyStart("db-1", .no_content),
+        dbState("{\"State\":{\"Running\":true,\"Health\":{\"Status\":\"unhealthy\"}}}"),
+    } ++ readiness_cleanup ++ [_]Response{
+        dependencyRename("db", ""),
+        dependencyStart("old-db", .no_content),
+        dependencyRename("web", ""),
+        dependencyStart("old-web", .no_content),
+    };
+    try run(.up, project, .{ .container_replacement = .on_config_change }, &responses, dependencyFailure(error.DependencyUnhealthy));
 }
 
 test "Compose depends_on restores original dependencies before their dependents" {
