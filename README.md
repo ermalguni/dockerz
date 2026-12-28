@@ -9,12 +9,12 @@ The Compose loader accepts a single YAML document from memory and returns an are
 Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
-- Service: `image`, `container_name`, `command`, `environment`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `healthcheck`, `depends_on`.
+- Service: `image`, `build`, `container_name`, `command`, `environment`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `healthcheck`, `depends_on`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
 
-Each service requires an image. Managed networks currently support only the `bridge` driver. External networks reference existing Docker networks; loading does not check their existence.
+Each service requires `image` or `build`. Managed networks currently support only the `bridge` driver. External networks reference existing Docker networks; loading does not check their existence.
 
 Commands accept string or list form. Environment entries and service networks accept mapping or list form. Services without `networks` or `network_mode` use the project's default network.
 
@@ -165,9 +165,65 @@ To check port rebinding and named-volume retention on a local Docker daemon, run
 `zig build test -Ddocker-integration=true -Dtest-filter='Compose replacement integration'`.
 The test uses Alpine 3.21 and 3.22 and creates and removes an isolated test project.
 
+### Building service images
+
+Use `build: .` for a local context with a `Dockerfile`, or use the long form:
+
+```yaml
+name: demo
+services:
+  web:
+    image: example/web:dev
+    build:
+      context: ./web
+      dockerfile: docker/Devfile
+      args:
+        MODE: development
+      target: dev
+      no_cache: false
+      pull: false
+```
+
+Pass the Compose file’s directory as a borrowed `std.Io.Dir` to `up()`:
+
+```zig
+var report = executor.up(loaded.value, .{
+    .build = .{ .context_dir = project_dir },
+    .container_replacement = .on_config_change,
+});
+defer report.deinit();
+```
+
+Paths are relative POSIX paths beneath `project_dir`; `dockerfile` is relative
+to the build context. Absolute paths, parent traversal, and symlinked context
+directories or Dockerfiles are rejected. The context is packed on the client
+and uploaded to the daemon, so a remote daemon does not need the same files.
+`.dockerignore` filters the archive before upload; `<Dockerfile>.dockerignore`
+takes precedence when present. The selected Dockerfile is always included.
+The completed archive is buffered in memory, with a default 64 MiB limit per
+build. Set `.build.max_context_bytes` to change it.
+
+A service with `build` submits a build on each `up()` and uses Docker’s layer
+cache unless `no_cache: true` is set. If `image` is present, it names the build
+output; otherwise the tag is the lowercase `<project>-<service>`. The
+`.image_pull` execution option only applies to image-only services. Use
+`build.pull: true` to refresh Dockerfile base images, and
+`.build.registry_config` for private base-image credentials.
+
+`up()` resolves the resulting image ID before changing containers. The same
+image ID and configuration reuse the existing container; a changed image
+requires `.container_replacement = .on_config_change`. On a build failure,
+`report.build_failure` names the service and includes Docker’s message when
+available. Build output images are not removed by `down()`.
+
+The builder uses Docker’s classic `/build` backend. `args` accepts mapping or
+`KEY=value` list form and does not inherit values from the host environment.
+Remote contexts, `pull_policy`, and BuildKit-specific Compose fields such as
+`secrets` and `ssh` are not supported.
+
 ### Refreshing a mutable image tag
 
-By default, `up()` uses a cached image and pulls only when it is missing. To check for updates to a tag such as `myapp:stable` each time you deploy:
+For image-only services, `up()` uses a cached image and pulls only when it is missing. To check for updates to a tag such as `myapp:stable` each time you deploy:
 
 ```zig
 var report = executor.up(project, .{

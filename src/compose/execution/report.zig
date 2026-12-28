@@ -22,9 +22,16 @@ pub const DependencyIssue = struct {
     err: anyerror,
 };
 
+/// Strings are owned by the report. The corresponding error is in Report.failure.
+pub const BuildIssue = struct {
+    service: []const u8,
+    message: ?[]const u8,
+};
+
 pub const Report = struct {
     arena: std.heap.ArenaAllocator,
     failure: ?anyerror = null,
+    build_failure: ?BuildIssue = null,
     cleanup_errors: std.ArrayList(CleanupError) = .empty,
     /// The dependency check that prevented up from starting a service.
     dependency_failure: ?DependencyIssue = null,

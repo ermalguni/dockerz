@@ -155,6 +155,54 @@ pub fn load(
     };
 }
 
+test "Compose build loads short and long forms with existing interpolation" {
+    var loaded = try load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    build: .
+        \\  web:
+        \\    image: example/web:dev
+        \\    build:
+        \\      context: ${CONTEXT:-web}
+        \\      dockerfile: docker/Devfile
+        \\      target: development
+        \\      args:
+        \\        MODE: ${MODE:-debug}
+        \\      no_cache: true
+        \\      pull: false
+    , .{ .interpolation = .{} });
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings(".", loaded.value.services[0].build.?.context);
+    try std.testing.expectEqual(null, loaded.value.services[0].image);
+    const web = loaded.value.services[1];
+    try std.testing.expectEqualStrings("example/web:dev", web.image.?);
+    try std.testing.expectEqualStrings("web", web.build.?.context);
+    try std.testing.expectEqualStrings("docker/Devfile", web.build.?.dockerfile.?);
+    try std.testing.expectEqualStrings("development", web.build.?.target.?);
+    try std.testing.expectEqualStrings("MODE", web.build.?.args[0].name);
+    try std.testing.expectEqualStrings("debug", web.build.?.args[0].value.?);
+    try std.testing.expectEqual(true, web.build.?.no_cache.?);
+    try std.testing.expectEqual(false, web.build.?.pull.?);
+}
+
+test "Compose build rejects invalid or unsupported definitions before execution" {
+    const source = "name: demo\nservices:\n  web:\n";
+    const cases = .{
+        .{ "    command: echo\n", error.MissingImage },
+        .{ "    image: ''\n    build: .\n", error.InvalidImageReference },
+        .{ "    build: ''\n", error.InvalidBuildContext },
+        .{ "    build: ../outside\n", error.InvalidBuildContext },
+        .{ "    build:\n      dockerfile: ../Dockerfile\n", error.InvalidBuildDockerfile },
+        .{ "    build:\n      args: [MODE]\n", error.MissingBuildArgValue },
+        .{ "    build:\n      args: [MODE=dev, MODE=prod]\n", error.DuplicateBuildArg },
+        .{ "    build:\n      secrets: [token]\n", error.UnsupportedComposeField },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectError(case[1], load(std.testing.allocator, source ++ case[0], .{}));
+    }
+}
+
 test "Compose container name validates resolved scalars and effective uniqueness" {
     const allocator = std.testing.allocator;
     const prefix = "name: demo\nservices:\n  web:\n    image: nginx\n    container_name: ";
@@ -196,7 +244,7 @@ test "Compose interpolation resolves values without rewriting YAML keys or exten
     });
     defer loaded.deinit();
     const service = loaded.value.services[0];
-    try std.testing.expectEqualStrings("nginx:stable", service.image);
+    try std.testing.expectEqualStrings("nginx:stable", service.image.?);
     try std.testing.expectEqualStrings("$KEY", service.environment[0].name);
     try std.testing.expectEqualStrings("a: #b\nc", service.environment[0].value.?);
     try std.testing.expectEqualStrings("a: #b\nc", service.environment[1].value.?);
@@ -211,7 +259,7 @@ test "Compose interpolation is opt-in and reports a field path" {
     ;
     var loaded = try load(std.testing.allocator, source, .{});
     defer loaded.deinit();
-    try std.testing.expectEqualStrings("nginx:$TAG", loaded.value.services[0].image);
+    try std.testing.expectEqualStrings("nginx:$TAG", loaded.value.services[0].image.?);
 
     var diagnostic: InterpolationDiagnostic = .{};
     try std.testing.expectError(error.MissingVariable, load(std.testing.allocator, source, .{
@@ -244,7 +292,7 @@ test "Compose interpolation owns resolved data and parses resolved ports" {
     @memset(tag, 0);
 
     const service = loaded.value.services[0];
-    try std.testing.expectEqualStrings("nginx:stable", service.image);
+    try std.testing.expectEqualStrings("nginx:stable", service.image.?);
     try std.testing.expectEqual(8080, service.ports[0].published.?);
     try std.testing.expectEqual(80, service.ports[0].target);
     try std.testing.expectEqual(null, service.environment[0].value);

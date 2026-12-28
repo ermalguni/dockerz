@@ -86,6 +86,7 @@ pub fn parseService(
         map,
         &.{
             "image",
+            "build",
             "container_name",
             "command",
             "network",
@@ -109,9 +110,8 @@ pub fn parseService(
 
     return .{
         .name = try allocator.dupe(u8, name),
-        .image = try allocator.dupe(u8, try scalar(
-            map.get("image") orelse return error.MissingImage,
-        )),
+        .image = if (map.get("image")) |v| try allocator.dupe(u8, try scalar(v)) else null,
+        .build = if (map.get("build")) |v| try parseBuild(allocator, v) else null,
         .container_name = if (map.get("container_name")) |v|
             try allocator.dupe(u8, v.asScalar() orelse return error.InvalidContainerName)
         else
@@ -140,6 +140,21 @@ pub fn parseService(
             try parseDependencies(allocator, v)
         else
             &.{},
+    };
+}
+
+fn parseBuild(allocator: std.mem.Allocator, value: Yaml.Value) !model.Build {
+    if (value.asScalar()) |path| return .{ .context = try allocator.dupe(u8, path) };
+
+    const map = value.asMap() orelse return error.InvalidBuild;
+    try checkFields(map, &.{ "context", "dockerfile", "args", "target", "no_cache", "pull" });
+    return .{
+        .context = if (map.get("context")) |v| try allocator.dupe(u8, try scalar(v)) else ".",
+        .dockerfile = if (map.get("dockerfile")) |v| try allocator.dupe(u8, try scalar(v)) else null,
+        .args = if (map.get("args")) |v| try parseEnvironment(allocator, v) else &.{},
+        .target = if (map.get("target")) |v| try allocator.dupe(u8, try scalar(v)) else null,
+        .no_cache = if (map.get("no_cache")) |v| try boolean(v) else null,
+        .pull = if (map.get("pull")) |v| try boolean(v) else null,
     };
 }
 

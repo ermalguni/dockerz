@@ -8,6 +8,7 @@ const execution = @import("execution/root.zig");
 pub const Project = model.Project;
 pub const LoadedProject = model.LoadedProject;
 pub const Service = model.Service;
+pub const Build = model.Build;
 pub const Dependency = model.Dependency;
 pub const Healthcheck = model.Healthcheck;
 pub const RestartPolicy = model.RestartPolicy;
@@ -33,6 +34,8 @@ pub const DotEnvOptions = dot_env.DotEnvOptions;
 
 pub const Executor = execution.Executor;
 pub const ExecutionOptions = execution.Options;
+pub const BuildExecutionOptions = @import("execution/options.zig").BuildOptions;
+pub const BuildIssue = @import("execution/report.zig").BuildIssue;
 pub const ImagePullPolicy = @import("execution/options.zig").ImagePullPolicy;
 pub const Report = execution.Report;
 pub const CleanupError = execution.CleanupError;
@@ -61,7 +64,7 @@ test "Compose dotenv values reach the project without a second expansion pass" {
     defer loaded.deinit();
 
     const service = loaded.value.services[0];
-    try std.testing.expectEqualStrings("nginx:stable", service.image);
+    try std.testing.expectEqualStrings("nginx:stable", service.image.?);
     try std.testing.expectEqualStrings("${TAG}", service.environment[0].value.?);
 }
 

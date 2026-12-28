@@ -50,6 +50,8 @@ const VolumeCheck = struct {
     hash: []const u8,
 };
 
+const BuildFile = struct { path: []const u8, content: []const u8 };
+
 const Response = struct {
     target: []const u8,
     body: []const u8 = "",
@@ -57,6 +59,7 @@ const Response = struct {
     status: std.http.Status = .ok,
     create: ?CreateCheck = null,
     volume: ?VolumeCheck = null,
+    build_files: ?[]const BuildFile = null,
     delay: ?std.Io.Duration = null,
 };
 
@@ -93,6 +96,7 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             try io.sleep(delay, .awake);
             continue;
         }
+        if (response.build_files) |files| try checkBuildArchive(&request, files);
         if (response.create) |check| {
             var buffer: [1024]u8 = undefined;
             const body = try request.readerExpectContinue(&buffer);
@@ -174,8 +178,45 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
     }
 }
 
+fn checkBuildArchive(request: *std.http.Server.Request, files: []const BuildFile) !void {
+    var headers = request.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "Content-Type")) {
+            try std.testing.expectEqualStrings("application/x-tar", header.value);
+            break;
+        }
+    } else return error.MissingBuildContentType;
+
+    var body_buffer: [8192]u8 = undefined;
+    const body = try request.readerExpectContinue(&body_buffer);
+    var name_buffer: [1024]u8 = undefined;
+    var link_buffer: [1024]u8 = undefined;
+    var archive: std.tar.Iterator = .init(body, .{
+        .file_name_buffer = &name_buffer,
+        .link_name_buffer = &link_buffer,
+    });
+    var remaining: u32 = (@as(u32, 1) << @as(u5, @intCast(files.len))) - 1;
+    while (try archive.next()) |entry| {
+        if (entry.kind == .directory) continue;
+        const index = for (files, 0..) |file, index| {
+            if (std.mem.eql(u8, file.path, entry.name)) break index;
+        } else return error.UnexpectedBuildArchiveEntry;
+        const bit = @as(u32, 1) << @as(u5, @intCast(index));
+        try std.testing.expect(remaining & bit != 0);
+        remaining &= ~bit;
+        try std.testing.expectEqual(.file, entry.kind);
+        try std.testing.expectEqual(files[index].content.len, entry.size);
+        var content_buffer: [512]u8 = undefined;
+        var content: std.Io.Writer = .fixed(&content_buffer);
+        try archive.streamRemaining(entry, &content);
+        try std.testing.expectEqualStrings(files[index].content, content.buffered());
+    }
+    try std.testing.expectEqual(@as(u32, 0), remaining);
+}
+
 const Expected = struct {
     failure: ?anyerror = null,
+    build_failure: ?@import("report.zig").BuildIssue = null,
     cleanup: []const execution.CleanupError = &.{},
     ensured: []const []const u8 = &.{},
     recovery: []const @import("report.zig").ReplacementRecovery = &.{},
@@ -217,6 +258,7 @@ fn run(
     };
     defer report.deinit();
     try std.testing.expectEqual(expected.failure, report.failure);
+    try std.testing.expectEqualDeep(expected.build_failure, report.build_failure);
     try std.testing.expectEqualDeep(expected.cleanup, report.cleanup_errors.items);
     try std.testing.expectEqualDeep(expected.ensured, report.ensured_volumes.items);
     try std.testing.expectEqualDeep(expected.recovery, report.replacement_recovery.items);
@@ -343,6 +385,194 @@ test "Compose container name is restored when replacement fails to start" {
 const shared_networks: []const model.Network = &.{
     .{ .key = "default", .engine_name = "shared", .configuration = .external },
 };
+
+const short_build_source =
+    \\name: demo
+    \\services:
+    \\  job:
+    \\    build: .
+    \\    network_mode: none
+;
+const default_build_request = "/v1.55/build?version=1&t=demo-job";
+const basic_dockerfile = "FROM scratch\nCOPY payload.txt /payload.txt\n";
+
+test "Compose build sends filtered context and starts the immutable built image" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "app", .default_dir);
+    try tmp.dir.createDir(io, "app/docker", .default_dir);
+    try tmp.dir.createDir(io, "app/ignored", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/docker/Devfile", .data = basic_dockerfile });
+    const ignore = "ignored\n!ignored/keep.txt\n**/*.key\nsecr?t[0-9]\ndocker/Devfile\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/.dockerignore", .data = ignore });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/ignored/keep.txt", .data = "include" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/ignored/private.txt", .data = "exclude" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/private.key", .data = "exclude" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/docker/private.key", .data = "exclude" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/secrét1", .data = "exclude" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/payload.txt", .data = "runtime" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "outside the context" });
+
+    var loaded = try @import("../loading/root.zig").load(allocator,
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    image: app:dev
+        \\    network_mode: none
+        \\    build:
+        \\      context: app
+        \\      dockerfile: ./docker/Devfile
+        \\      args: [MODE=a:b]
+        \\      target: dev
+        \\      no_cache: true
+        \\      pull: false
+    , .{});
+    defer loaded.deinit();
+    try run(.up, loaded.value, .{
+        .image_pull = .always,
+        .build = .{ .context_dir = tmp.dir },
+    }, &.{
+        .{
+            .target = "/v1.55/build?version=1&dockerfile=docker%2FDevfile&nocache=true" ++
+                "&pull=false&buildargs=%7B%22MODE%22%3A%22a%3Ab%22%7D&target=dev&t=app%3Adev",
+            .method = .POST,
+            .body = "{\"stream\":\"Successfully built image\\n\"}\n",
+            .build_files = &.{
+                .{ .path = "docker/Devfile", .content = basic_dockerfile },
+                .{ .path = ".dockerignore", .content = ignore },
+                .{ .path = "ignored/keep.txt", .content = "include" },
+                .{ .path = "payload.txt", .content = "runtime" },
+            },
+        },
+        .{ .target = "/v1.55/images/app%3Adev/json", .body = "{\"Id\":\"built-image-id\"}" },
+        .{ .target = container_inspect, .status = .not_found },
+        .{
+            .target = "/v1.55/containers/create?name=demo-job-1",
+            .method = .POST,
+            .status = .created,
+            .body = "{\"Id\":\"job-1\",\"Warnings\":[]}",
+            .create = .{ .config = .{}, .image = "built-image-id", .network_mode = "none" },
+        },
+        start,
+    }, .{});
+}
+
+test "Compose build failure retains daemon details without touching containers" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Dockerfile", .data = basic_dockerfile });
+    var loaded = try @import("../loading/root.zig").load(std.testing.allocator, short_build_source, .{});
+    defer loaded.deinit();
+
+    try run(.up, loaded.value, .{
+        .container_replacement = .on_config_change,
+        .build = .{ .context_dir = tmp.dir },
+    }, &.{.{
+        .target = default_build_request,
+        .method = .POST,
+        .body = "{\"errorDetail\":{\"message\":\"COPY failed: missing payload.txt\"}}\n",
+        .build_files = &.{.{ .path = "Dockerfile", .content = basic_dockerfile }},
+    }}, .{
+        .failure = error.BuildFailed,
+        .build_failure = .{ .service = "job", .message = "COPY failed: missing payload.txt" },
+    });
+
+    try run(.up, loaded.value, .{}, &.{}, .{
+        .failure = error.MissingBuildContextDir,
+        .build_failure = .{ .service = "job", .message = null },
+    });
+    try run(.up, loaded.value, .{
+        .build = .{ .context_dir = tmp.dir, .max_context_bytes = 1023 },
+    }, &.{}, .{
+        .failure = error.BuildContextTooLarge,
+        .build_failure = .{ .service = "job", .message = null },
+    });
+}
+
+test "Compose build integration runs a locally built image and reuses an unchanged build" {
+    if (!@import("test_options").docker_integration) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const base = std.testing.environ.getAlloc(allocator, "DOCKERZ_TEST_IMAGE") catch |err|
+        switch (err) {
+            error.EnvironmentVariableMissing => return error.SkipZigTest,
+            else => return err,
+        };
+    defer allocator.free(base);
+    var client = try Client.init(allocator, io, .{});
+    defer client.deinit();
+    try client.connect();
+    const inspected_base = try client.images().local().get(base, .{});
+    inspected_base.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const name = try allocator.print("dockerz-build-{x}", .{std.mem.readInt(u64, &nonce, .little)});
+    defer allocator.free(name);
+    const tag = try allocator.print("{s}-app", .{name});
+    defer allocator.free(tag);
+    const dockerfile = try allocator.print(
+        "FROM {s}\nLABEL io.dockerz.test={s}\nCOPY payload.txt /payload.txt\n",
+        .{ base, name },
+    );
+    defer allocator.free(dockerfile);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Dockerfile", .data = dockerfile });
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload.txt", .data = "built locally\n" });
+
+    var loaded = try @import("../loading/root.zig").load(allocator,
+        \\services:
+        \\  app:
+        \\    build: .
+        \\    network_mode: none
+        \\    command: [sleep, "120"]
+    , .{ .name = name });
+    defer loaded.deinit();
+    const executor: Executor = .{ .client = &client };
+    const options: execution.Options = .{ .build = .{ .context_dir = tmp.dir } };
+    defer {
+        const removed = client.images().local().remove(tag, .{}) catch |err| blk: {
+            if (err != error.NotFound) std.log.err("Failed to remove build test image: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (removed) |result| result.deinit();
+    }
+    defer {
+        var down_report = executor.downProject(loaded.value, options);
+        defer down_report.deinit();
+        if (down_report.failure) |err| std.log.err("Failed to remove build test project: {s}", .{@errorName(err)});
+    }
+
+    var first = executor.up(loaded.value, options);
+    defer first.deinit();
+    if (first.failure) |err| {
+        if (first.build_failure) |issue| {
+            if (issue.message) |message| std.debug.print("Build failed: {s}\n", .{message});
+        }
+        return err;
+    }
+    const created = first.created_containers.items;
+    try std.testing.expectEqual(@as(usize, 1), created.len);
+    const id = created[0].value.Id;
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    try client.containers().readFile(id, "/payload.txt", &output.writer, .{ .max_file_bytes = 1024 });
+    try std.testing.expectEqualStrings("built locally\n", output.written());
+
+    var second = executor.up(loaded.value, options);
+    defer second.deinit();
+    if (second.failure) |err| return err;
+    const container_name = try allocator.print("{s}-app-1", .{name});
+    defer allocator.free(container_name);
+    const inspected = try client.containers().get(container_name);
+    defer inspected.deinit();
+    try std.testing.expectEqualStrings(id, inspected.value.Id.?);
+    try std.testing.expectEqual(true, inspected.value.State.?.Running.?);
+}
 
 fn runUp(
     settings: ServiceSettings,

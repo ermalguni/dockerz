@@ -4,7 +4,7 @@ const composeModel = @import("../model.zig");
 const Options = @import("options.zig").Options;
 const Report = @import("report.zig").Report;
 const cleanup = @import("cleanup.zig");
-const resolveImage = @import("images.zig").resolveImage;
+const images = @import("images.zig");
 const ownership = @import("ownership.zig");
 const configuration = @import("configuration.zig");
 const volumes = @import("volumes.zig");
@@ -182,11 +182,16 @@ fn apply(
         const index = if (service_order) |order| order[position] else position;
         const service = project.services[index];
         const plan = &services[index];
-        const entry = try resolved_images.getOrPut(client.allocator, service.image);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try resolveImage(client, a, service.image, options);
-        }
-        const image = entry.value_ptr.*;
+        const image_ref = try images.imageReference(a, project.name, service);
+        const image = if (service.build != null)
+            try images.buildImage(client, report, service, image_ref, options.build)
+        else image: {
+            const entry = try resolved_images.getOrPut(client.allocator, image_ref);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = try images.resolveImage(client, a, image_ref, options);
+            }
+            break :image entry.value_ptr.*;
+        };
         const env = try environment(a, service.environment);
         const attachments = try canonicalAttachments(a, service, project.networks);
         const donor: ?usize = if (service.network_mode) |mode| switch (mode) {
@@ -209,7 +214,7 @@ fn apply(
         const identity = .{
             project.name,
             service.name,
-            service.image,
+            image_ref,
             image,
             service.command,
             env,

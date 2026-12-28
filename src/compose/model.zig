@@ -131,9 +131,52 @@ pub const Healthcheck = struct {
     }
 };
 
+pub const Build = struct {
+    /// Local path relative to the caller's build context directory.
+    context: []const u8 = ".",
+    /// Path within the context. Null uses `Dockerfile`.
+    dockerfile: ?[]const u8 = null,
+    args: []const EnvironmentEntry = &.{},
+    target: ?[]const u8 = null,
+    no_cache: ?bool = null,
+    pull: ?bool = null,
+
+    pub fn validate(self: Build) !void {
+        if (!isBuildPath(self.context, true)) return error.InvalidBuildContext;
+        if (self.dockerfile) |path| {
+            if (!isBuildPath(path, false)) return error.InvalidBuildDockerfile;
+        }
+        if (self.target) |target| {
+            if (!isValidName(target)) return error.InvalidBuildTarget;
+        }
+        for (self.args, 0..) |arg, index| {
+            if (arg.name.len == 0 or std.mem.findAny(u8, arg.name, "= \t\r\n\x00") != null)
+                return error.InvalidBuildArg;
+            const value = arg.value orelse return error.MissingBuildArgValue;
+            if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidBuildArg;
+            for (self.args[0..index]) |previous| {
+                if (std.mem.eql(u8, previous.name, arg.name)) return error.DuplicateBuildArg;
+            }
+        }
+    }
+
+    fn isBuildPath(path: []const u8, allow_root: bool) bool {
+        if (path.len == 0 or path[0] == '/' or
+            std.mem.findAny(u8, path, ":\\\x00") != null) return false;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        var has_name = false;
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "..")) return false;
+            if (part.len != 0 and !std.mem.eql(u8, part, ".")) has_name = true;
+        }
+        return allow_root or has_name;
+    }
+};
+
 pub const Service = struct {
     name: []const u8,
-    image: []const u8,
+    image: ?[]const u8 = null,
+    build: ?Build = null,
     container_name: ?[]const u8 = null,
     command: ?[]const []const u8 = null,
     environment: []EnvironmentEntry = &.{},
@@ -236,12 +279,15 @@ pub const Project = struct {
                 }
             }
 
-            if (service.image.len == 0 or
-                std.mem.findAny(
-                    u8,
-                    service.image,
-                    " \t\r\n\x00",
-                ) != null) return error.InvalidImageReference;
+            if (service.image) |image| {
+                if (image.len == 0 or std.mem.findAny(u8, image, " \t\r\n\x00") != null)
+                    return error.InvalidImageReference;
+                if (service.build != null and std.mem.findScalar(u8, image, '@') != null)
+                    return error.InvalidBuildImageTag;
+            } else if (service.build == null) {
+                return error.MissingImage;
+            }
+            if (service.build) |build| try build.validate();
 
             if (service.command) |command| {
                 for (command) |arg| {
