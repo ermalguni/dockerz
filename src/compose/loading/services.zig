@@ -2,6 +2,7 @@ const std = @import("std");
 const Yaml = @import("yaml").Yaml;
 const model = @import("../model.zig");
 const interpolation = @import("interpolation.zig");
+const env_file = @import("env_file.zig");
 const ports = @import("ports.zig");
 const healthcheck = @import("healthcheck.zig");
 const volumes = @import("volumes.zig");
@@ -73,12 +74,19 @@ fn parseEnvironment(
     return error.InvalidEnvironment;
 }
 
+const Options = struct {
+    gpa: std.mem.Allocator,
+    mounts: volumes.MountOptions,
+    env_files: ?env_file.Options,
+    variables: []const interpolation.Variable,
+};
+
 pub fn parseService(
     allocator: std.mem.Allocator,
     name: []const u8,
     value: Yaml.Value,
     networks: []model.Network,
-    mount_options: volumes.MountOptions,
+    options: Options,
 ) !model.Service {
     const map = value.asMap() orelse return error.ExpectedMapping;
 
@@ -91,6 +99,7 @@ pub fn parseService(
             "command",
             "network",
             "environment",
+            "env_file",
             "networks",
             "network_mode",
             "restart",
@@ -120,10 +129,7 @@ pub fn parseService(
             try parseCommand(allocator, v)
         else
             null,
-        .environment = if (map.get("environment")) |v|
-            try parseEnvironment(allocator, v)
-        else
-            &.{},
+        .environment = try parseServiceEnvironment(allocator, map, options),
         .networks = if (network_mode == null)
             try parseNetworkAttachments(allocator, attachments, networks)
         else
@@ -132,7 +138,7 @@ pub fn parseService(
         .restart = if (map.get("restart")) |v| try parseRestart(v) else .no,
         .ports = if (map.get("ports")) |v| try ports.parse(allocator, v) else &.{},
         .mounts = if (map.get("volumes")) |v|
-            try volumes.parseMounts(allocator, v, mount_options)
+            try volumes.parseMounts(allocator, v, options.mounts)
         else
             &.{},
         .healthcheck = if (map.get("healthcheck")) |v| try healthcheck.parse(allocator, v) else null,
@@ -141,6 +147,30 @@ pub fn parseService(
         else
             &.{},
     };
+}
+
+fn parseServiceEnvironment(
+    allocator: std.mem.Allocator,
+    map: Yaml.Map,
+    options: Options,
+) ![]model.EnvironmentEntry {
+    const inline_yaml = map.get("environment") orelse .null;
+    const files = map.get("env_file") orelse return parseEnvironment(allocator, inline_yaml);
+    if (files.asList()) |list| {
+        if (list.len == 0) return parseEnvironment(allocator, inline_yaml);
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(options.gpa);
+    defer scratch.deinit();
+    const temporary = scratch.allocator();
+    return env_file.resolve(
+        allocator,
+        temporary,
+        files,
+        try parseEnvironment(temporary, inline_yaml),
+        options.variables,
+        options.env_files,
+    );
 }
 
 fn parseBuild(allocator: std.mem.Allocator, value: Yaml.Value) !model.Build {

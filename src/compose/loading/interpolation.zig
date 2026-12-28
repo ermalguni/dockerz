@@ -54,6 +54,24 @@ pub fn expand(
     environment: []const Variable,
     diagnostic: ?*Diagnostic,
 ) ![]const u8 {
+    return expandWithLookup(allocator, input, VariableLookup{ .variables = environment }, diagnostic);
+}
+
+const VariableLookup = struct {
+    variables: []const Variable,
+    const missing_as_empty = false;
+
+    pub fn get(self: VariableLookup, name: []const u8) ?[]const u8 {
+        return lookup(self.variables, name);
+    }
+};
+
+pub fn expandWithLookup(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    environment: anytype,
+    diagnostic: ?*Diagnostic,
+) ![]const u8 {
     if (diagnostic) |d| d.len = 0;
 
     var output: std.ArrayList(u8) = .empty;
@@ -104,7 +122,7 @@ fn append(
 fn expandInto(
     allocator: std.mem.Allocator,
     input: []const u8,
-    environment: []const Variable,
+    environment: anytype,
     diagnostic: ?*Diagnostic,
     output: *std.ArrayList(u8),
     depth: usize,
@@ -149,12 +167,12 @@ fn expandInto(
         while (i < input.len and nameChar(input[i])) : (i += 1) {}
 
         const name = input[start..i];
-        const value = lookup(environment, name);
+        const value = environment.get(name);
 
         if (braced and i == input.len) return invalidExpression(diagnostic, expression_offset);
 
         if (!braced or input[i] == '}') {
-            const resolved = value orelse {
+            const resolved = value orelse if (@TypeOf(environment).missing_as_empty) "" else {
                 if (diagnostic) |d| d.set("missing variable {s} at byte {d}", .{ name, expression_offset });
                 return error.MissingVariable;
             };

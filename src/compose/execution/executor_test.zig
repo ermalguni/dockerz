@@ -40,6 +40,7 @@ const ServiceSettings = struct {
 const CreateCheck = struct {
     config: WireConfig,
     image: ?[]const u8 = null,
+    env: ?[]const []const u8 = null,
     label: ?*[67]u8 = null,
     network_mode: ?[]const u8 = null,
 };
@@ -105,6 +106,7 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             defer allocator.free(bytes);
             const CreateRequest = struct {
                 Image: []const u8,
+                Env: ?[]const []const u8 = null,
                 Healthcheck: ?@import("../../engine/generated/models.zig").HealthConfig = null,
                 ExposedPorts: ?std.json.ArrayHashMap(std.json.Value) = null,
                 NetworkingConfig: ?std.json.Value = null,
@@ -121,6 +123,9 @@ fn serve(io: std.Io, listener: *std.Io.net.Server, responses: []const Response) 
             });
             defer parsed.deinit();
             if (check.image) |image| try std.testing.expectEqualStrings(image, parsed.value.Image);
+            if (check.env) |env| {
+                try std.testing.expectEqualDeep(env, parsed.value.Env orelse return error.MissingEnv);
+            }
             if (check.network_mode) |mode| {
                 try std.testing.expectEqualStrings(mode, parsed.value.HostConfig.NetworkMode);
                 try std.testing.expect(parsed.value.NetworkingConfig == null);
@@ -395,6 +400,79 @@ const short_build_source =
 ;
 const default_build_request = "/v1.55/build?version=1&t=demo-job";
 const basic_dockerfile = "FROM scratch\nCOPY payload.txt /payload.txt\n";
+
+test "Compose env_file sends merged values and unsets to Docker" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "defaults.env",
+        .data = "MODE=default\r\nCLEAR=default\r\nREMOVE=default\r\nUNSET=default\r\n" ++
+            "HOST=localhost\r\nURL=\"http://$HOST:$PORT\" # base\r\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "override.env",
+        .data = "MODE=override\nUNSET\nLITERAL='${HOST}'\nMULTI='first\nsecond'\n" ++
+            "ESCAPED=\"a\\tb\\\"c\\$HOST\"\nEMPTY_REF=$UNKNOWN\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "raw.env",
+        .data = "RAW=\"${HOST}\" # kept  \n",
+    });
+
+    var loaded = try @import("../loading/root.zig").load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    image: alpine
+        \\    network_mode: none
+        \\    env_file:
+        \\      - "./${DEFAULTS}"
+        \\      - path: absent.env
+        \\        required: false
+        \\      - override.env
+        \\      - path: raw.env
+        \\        format: raw
+        \\    environment:
+        \\      - CLEAR=
+        \\      - REMOVE
+    , .{
+        .env_files = .{ .io = io, .dir = tmp.dir },
+        .interpolation = .{ .variables = &.{
+            .{ .name = "DEFAULTS", .value = "defaults.env" },
+            .{ .name = "PORT", .value = "8080" },
+        } },
+    });
+    defer loaded.deinit();
+
+    // The executor uses the loaded snapshot even if a source changes before up().
+    try tmp.dir.writeFile(io, .{ .sub_path = "override.env", .data = "MODE=changed\n" });
+
+    try run(.up, loaded.value, .{}, &.{
+        preflight[1],
+        .{ .target = container_inspect, .status = .not_found },
+        .{
+            .target = "/v1.55/containers/create?name=demo-job-1",
+            .method = .POST,
+            .status = .created,
+            .body = "{\"Id\":\"job-1\",\"Warnings\":[]}",
+            .create = .{ .config = .{}, .env = &.{
+                "CLEAR=",
+                "EMPTY_REF=",
+                "ESCAPED=a\tb\"c$HOST",
+                "HOST=localhost",
+                "LITERAL=${HOST}",
+                "MODE=override",
+                "MULTI=first\nsecond",
+                "RAW=\"${HOST}\" # kept  ",
+                "REMOVE",
+                "UNSET",
+                "URL=http://localhost:8080",
+            } },
+        },
+        start,
+    }, .{});
+}
 
 test "Compose build sends filtered context and starts the immutable built image" {
     const allocator = std.testing.allocator;

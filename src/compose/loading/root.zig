@@ -15,6 +15,7 @@ const scalar = @import("yaml.zig").scalar;
 pub const Variable = @import("interpolation.zig").Variable;
 
 pub const InterpolationDiagnostic = @import("interpolation.zig").Diagnostic;
+pub const EnvFileOptions = @import("env_file.zig").Options;
 
 pub const InterpolationOptions = struct {
     variables: []const Variable = &.{},
@@ -27,6 +28,8 @@ pub const Options = struct {
     /// Absolute daemon-host path used to resolve relative bind sources.
     bind_base_dir: ?[]const u8 = null,
     interpolation: ?InterpolationOptions = null,
+    /// Enables reading service env_file declarations from the caller's filesystem.
+    env_files: ?EnvFileOptions = null,
 };
 
 pub fn load(
@@ -135,7 +138,12 @@ pub fn load(
             entry.key_ptr.*,
             entry.value_ptr.*,
             networks.items,
-            .{ .volumes = volumes, .bind_base_dir = options.bind_base_dir },
+            .{
+                .gpa = gpa,
+                .mounts = .{ .volumes = volumes, .bind_base_dir = options.bind_base_dir },
+                .env_files = options.env_files,
+                .variables = if (options.interpolation) |settings| settings.variables else &.{},
+            },
         );
         service_index += 1;
     }
@@ -153,6 +161,75 @@ pub fn load(
         .arena = arena,
         .value = project,
     };
+}
+
+test "Compose env_file scalar is service-local and separate from YAML interpolation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "config", .default_dir);
+    const dir = try tmp.dir.openDir(io, "config", .{});
+    defer dir.close(io);
+    const data = "\xef\xbb\xbfexport TAG: env\nTAG=file\nAPP=${TAG}-app\n";
+    try dir.writeFile(io, .{ .sub_path = "app.env", .data = data });
+    var loaded = try load(std.testing.allocator,
+        \\name: demo
+        \\services:
+        \\  job:
+        \\    image: "alpine:${TAG}"
+        \\    env_file: app.env
+        \\  other:
+        \\    image: busybox
+        \\    env_file: []
+    , .{
+        .env_files = .{ .io = io, .dir = dir, .max_file_bytes = data.len },
+        .interpolation = .{ .variables = &.{.{ .name = "TAG", .value = "project" }} },
+    });
+    defer loaded.deinit();
+    const expected: []const model.EnvironmentEntry = &.{
+        .{ .name = "TAG", .value = "file" },
+        .{ .name = "APP", .value = "project-app" },
+    };
+    try std.testing.expectEqualStrings("alpine:project", loaded.value.services[0].image.?);
+    try std.testing.expectEqualDeep(expected, loaded.value.services[0].environment);
+    try std.testing.expectEqual(@as(usize, 0), loaded.value.services[1].environment.len);
+}
+
+test "Compose env_file rejects missing required files, invalid input and oversized files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.env", .data = "KEY='unclosed" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nul.env", .data = "KEY=a\x00b" });
+    const suffix = "name: demo\nservices:\n  app:\n    image: alpine\n    env_file:";
+    const missing = suffix ++ " missing.env\n";
+    const options: Options = .{ .env_files = .{ .io = io, .dir = tmp.dir } };
+
+    try std.testing.expectError(error.MissingEnvFileOptions, load(allocator, missing, .{}));
+    try std.testing.expectError(error.FileNotFound, load(allocator, missing, options));
+    try std.testing.expectError(error.UnclosedEnvFileQuote, load(
+        allocator,
+        suffix ++ "\n      - path: bad.env\n        required: false\n",
+        options,
+    ));
+    try std.testing.expectError(error.InvalidEnvFile, load(allocator, suffix ++ " nul.env\n", options));
+    try std.testing.expectError(error.InvalidEnvFilePath, load(allocator, suffix ++ " ''\n", options));
+    try std.testing.expectError(error.UnsupportedEnvFileFormat, load(
+        allocator,
+        suffix ++ "\n      - path: missing.env\n        format: yaml\n",
+        options,
+    ));
+    try std.testing.expectError(error.EnvFileTooLarge, load(
+        allocator,
+        suffix ++ " bad.env\n",
+        .{ .env_files = .{ .io = io, .dir = tmp.dir, .max_file_bytes = 4 } },
+    ));
+    try std.testing.expectError(error.DuplicateEnvironment, load(
+        allocator,
+        missing ++ "    environment: [KEY=first, KEY=second]\n",
+        options,
+    ));
 }
 
 test "Compose build loads short and long forms with existing interpolation" {

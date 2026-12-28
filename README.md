@@ -4,12 +4,12 @@ Docker bindings for Zig
 
 ## Docker Compose support
 
-The Compose loader accepts a single YAML document from memory and returns an arena-owned `LoadedProject`. The caller handles file reading and calls `LoadedProject.deinit()` when finished.
+The Compose loader accepts a single YAML document from memory and returns an arena-owned `LoadedProject`. The caller supplies the YAML and calls `LoadedProject.deinit()` when finished.
 
 Supported fields:
 
 - Project: `name`, `services`, `networks`, `volumes`.
-- Service: `image`, `build`, `container_name`, `command`, `environment`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `healthcheck`, `depends_on`.
+- Service: `image`, `build`, `container_name`, `command`, `environment`, `env_file`, `networks`, `network_mode`, `restart`, `ports`, `volumes`, `healthcheck`, `depends_on`.
 - Network: `name`, `driver`, `internal`, `external`.
 - Service network attachment: `aliases`.
 - Named volume: `name`, `external`, `driver` (managed volumes support `local` only).
@@ -253,7 +253,56 @@ Omitting `.interpolation` leaves dollar expressions unchanged. Passing `.interpo
 
 With an optional `.interpolation.diagnostic`, callers can read `text()` and `fieldPath()` after an expansion error without exposing resolved values.
 
-The loader does not read process variables, discover `.env` files, or support service `env_file:`. Pass a value into a container explicitly with `TAG: "${TAG}"` under `environment`; bare environment entries do not inherit interpolation variables.
+The loader does not read process variables or discover a project `.env` file. Pass a
+project interpolation value into a container explicitly with `TAG: "${TAG}"`
+under `environment`; bare `environment` entries do not inherit interpolation values.
+
+#### Service `env_file`
+
+Use `env_file: ./app.env` or a list of files. A list can mix paths and mappings:
+
+```yaml
+services:
+  app:
+    image: myapp
+    env_file:
+      - ./defaults.env
+      - path: ./local.env
+        required: false
+      - path: ./literal.env
+        format: raw
+    environment:
+      LOG_LEVEL: info
+```
+
+Pass the directory containing the Compose file to `compose.load`:
+
+```zig
+var loaded = try compose.load(allocator, source, .{
+    .name = "demo",
+    .env_files = .{ .io = io, .dir = compose_dir },
+});
+defer loaded.deinit();
+```
+
+The loader reads files from the application's filesystem, not the Docker daemon.
+Relative paths are resolved from `compose_dir`; absolute paths are allowed.
+The directory is not a sandbox: enable file access only for trusted Compose input.
+Each file is limited to 1 MiB by default; set `.env_files.max_file_bytes` to change it.
+`required: false` skips a missing file, but malformed or unreadable files still fail.
+
+Later files override earlier files. Inline `environment` wins over every file,
+including explicit empty values and bare or null entries that unset a variable.
+Normal files support `KEY=value`, `KEY: value`, bare keys to unset, comments, and
+quoted values. Unquoted and double-quoted values expand variables from caller
+interpolation settings, preceding file assignments, and inline service values,
+in that order. Unresolved simple references become empty; single-quoted values
+do not expand. `format: raw` preserves everything after `=`, including quotes,
+whitespace, and dollar signs.
+
+File values affect only the service's container environment. They do not feed
+back into YAML interpolation. `load` snapshots the merged values; reload the
+Compose source after editing an env file before calling `up()` again.
 
 #### Parsing supplied `.env` contents
 

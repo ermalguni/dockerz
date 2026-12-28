@@ -29,7 +29,8 @@ const Scope = enum {
             .service => if (std.mem.eql(u8, key, "networks") or
                 std.mem.eql(u8, key, "depends_on"))
                 .attachments
-            else if (std.mem.eql(u8, key, "ports") or std.mem.eql(u8, key, "volumes"))
+            else if (std.mem.eql(u8, key, "ports") or std.mem.eql(u8, key, "volumes") or
+                std.mem.eql(u8, key, "env_file"))
                 .entries
             else if (std.mem.eql(u8, key, "healthcheck"))
                 .entry
