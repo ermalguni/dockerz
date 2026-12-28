@@ -6,6 +6,10 @@ pub const ClientConfig = @import("client.zig").ClientConfig;
 pub const TransportConfig = @import("client.zig").TransportConfig;
 pub const RequestDiagnostic = @import("client.zig").RequestDiagnostic;
 pub const RequestScope = @import("client.zig").RequestScope;
+pub const discoverClientConfig = @import("discovery.zig").discoverClientConfig;
+pub const DiscoverOptions = @import("discovery.zig").DiscoverOptions;
+pub const DiscoveredClientConfig = @import("discovery.zig").DiscoveredClientConfig;
+pub const DiscoverySource = @import("discovery.zig").Source;
 
 pub const Version = @import("system/version.zig").Version;
 pub const supported_versions = @import("system/version.zig").supported_versions;
@@ -31,4 +35,5 @@ test {
 
     _ = @import("transport/tcp.zig");
     _ = @import("transport/unix.zig");
+    _ = @import("discovery.zig");
 }

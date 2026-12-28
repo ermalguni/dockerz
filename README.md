@@ -210,6 +210,22 @@ Connect before sharing a client between tasks. Use an allocator that supports th
 TCP transport uses HTTP when `tls` is null and HTTPS when it is configured. An empty TLS configuration uses system CA trust. Custom CAs and mutual-TLS client certificates are supported. TLS paths and directory handles are borrowed and must remain valid for the client's lifetime.
 With the pinned TLS dependency, use a DNS hostname matching the server certificate. An IP-SAN-only connection was observed to fail hostname validation. Server verification remains enabled by default.
 
+### Environment and Docker context discovery
+
+Use `engine.discoverClientConfig` to resolve daemon transport and TLS settings from `DOCKER_HOST`, `DOCKER_TLS_VERIFY`, `DOCKER_TLS`, `DOCKER_CERT_PATH`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, and Docker CLI context metadata under `contexts/meta` and `contexts/tls`:
+
+```zig
+var discovered = try engine.discoverClientConfig(allocator, io, .{
+    .environ = init.environ,
+});
+defer discovered.deinit();
+
+var client = try engine.Client.init(allocator, io, discovered.config);
+defer client.deinit();
+```
+
+Precedence matches the Docker CLI: explicit `host` override, `DOCKER_HOST`, explicit `context` override, `DOCKER_CONTEXT`, `currentContext` in `<docker_config_dir>/config.json`, then `default_unix_socket` (`/var/run/docker.sock`). Keep `discovered` alive until after `client.deinit()` because `Client` borrows the discovered TLS file paths. `ssh://` and Windows named-pipe hosts are not supported and return `error.UnsupportedDockerHostScheme`.
+
 ### Configurable ownership labels
 
 The Compose executor uses Docker labels to identify resources it manages and detect configuration changes. Configure label keys through `compose.ExecutionOptions.labels`; omitted fields retain their defaults.
