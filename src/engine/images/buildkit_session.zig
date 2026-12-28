@@ -1,6 +1,8 @@
 const std = @import("std");
 const dusty = @import("dusty");
 const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
+const RequestDiagnostic = @import("../client.zig").RequestDiagnostic;
 const Endpoints = @import("builder_endpoints.zig");
 
 const id_header = "X-Docker-Expose-Session-Uuid";
@@ -47,13 +49,13 @@ pub fn validateId(id: []const u8) !void {
     }
 }
 
-pub fn open(client: *Client, options: Options) !Session {
+pub fn open(scope: RequestScope, options: Options) !Session {
     try validateId(options.id);
     for (options.methods) |method| {
         if (!validMethod(method)) return error.InvalidBuildKitMethod;
     }
 
-    const allocator = client.allocator;
+    const allocator = scope.client.allocator;
     var headers = try std.ArrayList(std.http.Header).initCapacity(allocator, options.methods.len + 3);
     defer headers.deinit(allocator);
     headers.appendAssumeCapacity(.{ .name = id_header, .value = options.id });
@@ -78,7 +80,7 @@ pub fn open(client: *Client, options: Options) !Session {
         });
     }
 
-    return .{ .response = try client.requestUpgraded(.{
+    return .{ .response = try scope.requestUpgraded(.{
         .target = Endpoints.Session.path,
         .versioned = false,
         .method = .post,
@@ -155,11 +157,13 @@ test "BuildKit session rejects an unexpected upgrade and preserves daemon errors
 
     var task = try io.concurrent(serveSessionErrors, .{ io, &listener });
     defer _ = task.cancel(io) catch {};
-    const builder = client.images().builder();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const builder = client.requestScope(&diagnostic).images().builder();
     const options: Options = .{ .id = "session-01", .methods = &.{} };
     try std.testing.expectError(error.InvalidUpgrade, builder.openSession(options));
     try std.testing.expectError(error.UnexpectedHttpStatus, builder.openSession(options));
-    try std.testing.expectEqualStrings("session rejected", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("session rejected", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 

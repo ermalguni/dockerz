@@ -1,5 +1,5 @@
 const std = @import("std");
-const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
@@ -51,10 +51,10 @@ pub const DiskUsageResponse = struct {
 };
 
 pub const System = struct {
-    client: *Client,
+    scope: RequestScope,
 
     pub fn ping(self: System) !void {
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = Endpoints.Ping.path,
             .versioned = false,
             .method = .get,
@@ -72,7 +72,7 @@ pub const System = struct {
     }
 
     pub fn pingHead(self: System) !void {
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = Endpoints.PingHead.path,
             .versioned = false,
             .method = .head,
@@ -84,7 +84,7 @@ pub const System = struct {
     pub fn version(
         self: System,
     ) !std.json.Parsed(models.SystemVersion) {
-        return self.client.getJson(models.SystemVersion, .{
+        return self.scope.getJson(models.SystemVersion, .{
             .target = Endpoints.Version.path,
             .versioned = false,
             .method = .get,
@@ -94,7 +94,7 @@ pub const System = struct {
     }
 
     pub fn negotiateVersion(self: System) !Version {
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = Endpoints.Version.path,
             .versioned = false,
             .method = .get,
@@ -107,7 +107,7 @@ pub const System = struct {
             return VersionError.MissingApiVersion;
 
         return negotiateVersionBody(
-            self.client.allocator,
+            self.scope.client.allocator,
             body,
         );
     }
@@ -115,7 +115,7 @@ pub const System = struct {
     pub fn info(
         self: System,
     ) !std.json.Parsed(models.SystemInfo) {
-        return self.client.getJson(models.SystemInfo, .{
+        return self.scope.getJson(models.SystemInfo, .{
             .target = Endpoints.Info.path,
             .versioned = true,
             .method = .get,
@@ -128,15 +128,15 @@ pub const System = struct {
         credentials: AuthRequest,
     ) !?std.json.Parsed(models.AuthResponse) {
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             credentials,
             .{
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = Endpoints.Auth.path,
             .versioned = true,
             .method = .post,
@@ -156,7 +156,7 @@ pub const System = struct {
 
         const parsed = try std.json.parseFromSlice(
             models.AuthResponse,
-            self.client.allocator,
+            self.scope.client.allocator,
             body,
             .{
                 .allocate = .alloc_always,
@@ -171,7 +171,7 @@ pub const System = struct {
         self: System,
         options: DiskUsageOptions,
     ) !std.json.Parsed(DiskUsageResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -181,7 +181,7 @@ pub const System = struct {
             options,
         );
 
-        return self.client.getJson(DiskUsageResponse, .{
+        return self.scope.getJson(DiskUsageResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -195,7 +195,7 @@ pub const System = struct {
         options: EventsOptions,
         handler: anytype,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -205,7 +205,7 @@ pub const System = struct {
             options,
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -218,7 +218,7 @@ pub const System = struct {
         var buffer: [8192]u8 = undefined;
         var body = try response.reader(&buffer);
 
-        var line: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var line: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer line.deinit();
 
         var reached_end = false;
@@ -251,7 +251,7 @@ pub const System = struct {
 
             const event = try std.json.parseFromSlice(
                 models.EventMessage,
-                self.client.allocator,
+                self.scope.client.allocator,
                 bytes,
                 .{
                     .allocate = .alloc_if_needed,

@@ -1,5 +1,5 @@
 const std = @import("std");
-const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
@@ -76,13 +76,13 @@ pub const PruneResponse = struct {
 };
 
 pub const Networks = struct {
-    client: *Client,
+    scope: RequestScope,
 
     pub fn list(
         self: Networks,
         options: ListOptions,
     ) !std.json.Parsed([]const models.Network) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -92,7 +92,7 @@ pub const Networks = struct {
             options,
         );
 
-        return self.client.getJson([]const models.Network, .{
+        return self.scope.getJson([]const models.Network, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -105,7 +105,7 @@ pub const Networks = struct {
         name_or_id: []const u8,
         options: GetOptions,
     ) !std.json.Parsed(InspectResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -119,7 +119,7 @@ pub const Networks = struct {
             options,
         );
 
-        return self.client.getJson(InspectResponse, .{
+        return self.scope.getJson(InspectResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -132,15 +132,15 @@ pub const Networks = struct {
         request: CreateRequest,
     ) !std.json.Parsed(models.NetworkCreateResponse) {
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             request,
             .{
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        return self.client.getJson(models.NetworkCreateResponse, .{
+        return self.scope.getJson(models.NetworkCreateResponse, .{
             .target = Endpoints.Create.path,
             .versioned = true,
             .method = .post,
@@ -154,7 +154,7 @@ pub const Networks = struct {
         self: Networks,
         name_or_id: []const u8,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -168,7 +168,7 @@ pub const Networks = struct {
             .{},
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .delete,
@@ -183,7 +183,7 @@ pub const Networks = struct {
         container: []const u8,
         options: ConnectOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -203,15 +203,15 @@ pub const Networks = struct {
         };
 
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             request,
             .{
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -228,7 +228,7 @@ pub const Networks = struct {
         container: []const u8,
         options: DisconnectOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -248,15 +248,15 @@ pub const Networks = struct {
         };
 
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             request,
             .{
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -271,7 +271,7 @@ pub const Networks = struct {
         self: Networks,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -281,7 +281,7 @@ pub const Networks = struct {
             options,
         );
 
-        return self.client.getJson(PruneResponse, .{
+        return self.scope.getJson(PruneResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,

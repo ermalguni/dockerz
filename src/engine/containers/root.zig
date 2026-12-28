@@ -1,6 +1,8 @@
 const std = @import("std");
 const dusty = @import("dusty");
 const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
+const RequestDiagnostic = @import("../client.zig").RequestDiagnostic;
 const models = @import("../generated/models.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
 const Endpoints = @import("endpoints.zig");
@@ -238,7 +240,12 @@ pub const ExecSession = struct {
         return self.response.transport.writer;
     }
 
-    pub fn resize(self: *const ExecSession, size: struct { rows: u32, columns: u32 }) !void {
+    pub fn resize(self: *const ExecSession, size: struct {
+        rows: u32,
+        columns: u32,
+        diagnostic: ?*RequestDiagnostic = null,
+    }) !void {
+        const scope = self.client.requestScope(size.diagnostic);
         var target: std.Io.Writer.Allocating = .init(self.client.allocator);
         defer target.deinit();
         const id: std.Uri.Component = .{ .raw = self.id.value.Id };
@@ -248,7 +255,7 @@ pub const ExecSession = struct {
             .{std.fmt.alt(id, .formatEscaped)},
             .{ .rows = @as(?u64, size.rows), .columns = @as(?u64, size.columns) },
         );
-        var response = try self.client.request(.{
+        var response = try scope.request(.{
             .target = target.writer.buffered(),
             .method = .post,
             .timeout = self.timeout,
@@ -256,8 +263,9 @@ pub const ExecSession = struct {
         response.deinit();
     }
 
-    pub fn exitCode(self: *const ExecSession) !i64 {
-        return self.client.containers().execExitCode(self.id.value.Id, self.timeout);
+    pub fn exitCode(self: *const ExecSession, diagnostic: ?*RequestDiagnostic) !i64 {
+        const scope = self.client.requestScope(diagnostic);
+        return scope.containers().execExitCode(self.id.value.Id, self.timeout);
     }
 
     pub fn deinit(self: *ExecSession) void {
@@ -380,10 +388,10 @@ pub const ContainerCreateRequest = struct {
 };
 
 pub const Containers = struct {
-    client: *Client,
+    scope: RequestScope,
 
     pub fn list(self: Containers, options: ListOptions) !std.json.Parsed([]const models.ContainerSummary) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const writer = &target.writer;
@@ -395,14 +403,14 @@ pub const Containers = struct {
             options,
         );
 
-        return self.client.getJson([]const models.ContainerSummary, .{
+        return self.scope.getJson([]const models.ContainerSummary, .{
             .target = writer.buffered(),
             .versioned = true,
         });
     }
 
     pub fn get(self: Containers, name_or_id: []const u8) !std.json.Parsed(models.ContainerInspectResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -416,14 +424,14 @@ pub const Containers = struct {
             .{},
         );
 
-        return self.client.getJson(models.ContainerInspectResponse, .{
+        return self.scope.getJson(models.ContainerInspectResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
         });
     }
 
     pub fn create(self: Containers, request: ContainerCreateRequest, options: CreateOptions) !std.json.Parsed(models.ContainerCreateResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const writer = &target.writer;
@@ -436,15 +444,15 @@ pub const Containers = struct {
         );
 
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             request,
             .{
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        return self.client.getJson(models.ContainerCreateResponse, .{
+        return self.scope.getJson(models.ContainerCreateResponse, .{
             .target = writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -455,7 +463,7 @@ pub const Containers = struct {
     }
 
     pub fn start(self: Containers, name_or_id: []const u8, options: StartOptions) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -469,7 +477,7 @@ pub const Containers = struct {
             options,
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -501,7 +509,7 @@ pub const Containers = struct {
         destination: *std.Io.Writer,
         options: ArchiveOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -512,7 +520,7 @@ pub const Containers = struct {
             .{},
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .stream = true,
             .timeout = options.timeout,
@@ -544,7 +552,7 @@ pub const Containers = struct {
         if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null)
             return error.InvalidContainerPath;
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -559,7 +567,7 @@ pub const Containers = struct {
             },
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .put,
@@ -634,7 +642,7 @@ pub const Containers = struct {
 
             var buffer: [4096]u8 = undefined;
             var body = try response.reader(&buffer);
-            break :tar directory.read(self.client.allocator, &body.interface, options) catch |err|
+            break :tar directory.read(self.scope.client.allocator, &body.interface, options) catch |err|
                 if (err == error.ReadFailed) body.err orelse err else err;
         };
 
@@ -685,15 +693,15 @@ pub const Containers = struct {
             "  printf '%s\\t%s\\t%s\\0' \"$t\" \"$s\" \"$b\"\n" ++
             "done";
 
-        var listing = DirectoryListing{ .entries = &.{}, .arena = .init(self.client.allocator) };
+        var listing = DirectoryListing{ .entries = &.{}, .arena = .init(self.scope.client.allocator) };
         errdefer listing.deinit();
 
         var entries: std.ArrayList(DirectoryEntry) = .empty;
-        defer entries.deinit(self.client.allocator);
+        defer entries.deinit(self.scope.client.allocator);
 
         var stdout_buf: [4096]u8 = undefined;
         var entry_writer = walk.EntryCollectorWriter.init(
-            self.client.allocator,
+            self.scope.client.allocator,
             listing.arena.allocator(),
             &entries,
             &stdout_buf,
@@ -702,8 +710,8 @@ pub const Containers = struct {
         );
         defer entry_writer.deinit();
 
-        const stderr_buf = try self.client.allocator.alloc(u8, options.max_stderr_bytes);
-        defer self.client.allocator.free(stderr_buf);
+        const stderr_buf = try self.scope.client.allocator.alloc(u8, options.max_stderr_bytes);
+        defer self.scope.client.allocator.free(stderr_buf);
         var stderr_io_buf: [512]u8 = undefined;
         var stderr_writer = walk.BoundedWriter.init(stderr_buf, &stderr_io_buf);
 
@@ -742,15 +750,15 @@ pub const Containers = struct {
         if (path.len == 0 or path[0] != '/' or std.mem.findScalar(u8, path, 0) != null)
             return error.InvalidContainerPath;
 
-        var listing = PathListing{ .paths = &.{}, .arena = .init(self.client.allocator) };
+        var listing = PathListing{ .paths = &.{}, .arena = .init(self.scope.client.allocator) };
         errdefer listing.deinit();
 
         var paths: std.ArrayList([]const u8) = .empty;
-        defer paths.deinit(self.client.allocator);
+        defer paths.deinit(self.scope.client.allocator);
 
         var stdout_buf: [4096]u8 = undefined;
         var path_writer = walk.PathCollectorWriter.init(
-            self.client.allocator,
+            self.scope.client.allocator,
             listing.arena.allocator(),
             &paths,
             &stdout_buf,
@@ -759,8 +767,8 @@ pub const Containers = struct {
         );
         defer path_writer.deinit();
 
-        const stderr_buf = try self.client.allocator.alloc(u8, options.max_stderr_bytes);
-        defer self.client.allocator.free(stderr_buf);
+        const stderr_buf = try self.scope.client.allocator.alloc(u8, options.max_stderr_bytes);
+        defer self.scope.client.allocator.free(stderr_buf);
         var stderr_io_buf: [512]u8 = undefined;
         var stderr_writer = walk.BoundedWriter.init(stderr_buf, &stderr_io_buf);
 
@@ -794,7 +802,7 @@ pub const Containers = struct {
         path: []const u8,
         timeout: std.Io.Timeout,
     ) !@import("dusty").ClientResponse {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -804,7 +812,7 @@ pub const Containers = struct {
             .{std.fmt.alt(id, .formatEscaped)},
             .{ .path = path },
         );
-        return self.client.request(.{
+        return self.scope.request(.{
             .target = target.writer.buffered(),
             .stream = true,
             .timeout = timeout,
@@ -832,7 +840,7 @@ pub const Containers = struct {
         };
         if (format == .raw and output.stdout == null) return error.RawOutputRequiresStdout;
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -851,7 +859,7 @@ pub const Containers = struct {
             },
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .stream = true,
             .timeout = options.timeout,
@@ -868,7 +876,7 @@ pub const Containers = struct {
         options: AttachOptions,
     ) !AttachSession {
         try options.validate();
-        const version = self.client.negotiated_version orelse
+        const version = self.scope.client.negotiated_version orelse
             return error.ApiVersionNotNegotiated;
         // Before v1.42, Docker labeled both stream formats as raw.
         const inspected = if (version.order(.{ .major = 1, .minor = 42 }) == .lt)
@@ -887,7 +895,7 @@ pub const Containers = struct {
             break :format if (tty) .raw else .multiplexed;
         } else null;
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
         const id: std.Uri.Component = .{ .raw = container };
         try writeEndpointTarget(
@@ -897,7 +905,7 @@ pub const Containers = struct {
             options,
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .method = .post,
             .expected_status = .switching_protocols,
@@ -916,7 +924,7 @@ pub const Containers = struct {
         options: AttachOptions,
     ) !WebSocketAttachSession {
         try options.validate();
-        const version = self.client.negotiated_version orelse
+        const version = self.scope.client.negotiated_version orelse
             return error.ApiVersionNotNegotiated;
         if (version.order(.{ .major = 1, .minor = 42 }) == .lt) {
             // Older daemons ignore the channel flags and always attach all three.
@@ -924,7 +932,7 @@ pub const Containers = struct {
                 return error.UnsupportedWebSocketAttachChannels;
         }
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
         const id: std.Uri.Component = .{ .raw = name_or_id };
         try writeEndpointTarget(
@@ -934,14 +942,14 @@ pub const Containers = struct {
             options,
         );
         return .{
-            .websocket = try self.client.connectWebSocket(target.writer.buffered()),
+            .websocket = try self.scope.client.connectWebSocket(target.writer.buffered()),
             .stdin = options.stdin,
         };
     }
 
     /// Resizes the main process's TTY, not an exec session's TTY.
     pub fn resize(self: Containers, name_or_id: []const u8, options: ResizeOptions) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
         const id: std.Uri.Component = .{ .raw = name_or_id };
         try writeEndpointTarget(
@@ -950,7 +958,7 @@ pub const Containers = struct {
             .{std.fmt.alt(id, .formatEscaped)},
             .{ .rows = @as(u64, options.rows), .columns = @as(u64, options.columns) },
         );
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .method = .post,
             .timeout = options.timeout,
@@ -965,14 +973,14 @@ pub const Containers = struct {
         name_or_id: []const u8,
         options: ExecOptions,
     ) !ExecSession {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
         const created = try self.execCreate(&target, name_or_id, options, .interactive);
         errdefer created.deinit();
 
         const response = try self.execStart(&target, created.value.Id, .interactive, options.timeout);
         return .{
-            .client = self.client,
+            .client = self.scope.client,
             .id = created,
             .response = response,
             .timeout = options.timeout,
@@ -987,7 +995,7 @@ pub const Containers = struct {
         options: ExecOptions,
         output: StreamOutput,
     ) !i64 {
-        const allocator = self.client.allocator;
+        const allocator = self.scope.client.allocator;
         var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
 
@@ -1012,7 +1020,7 @@ pub const Containers = struct {
         name_or_id: []const u8,
         options: ExecOptions,
     ) !std.json.Parsed(models.IDResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const created = try self.execCreate(&target, name_or_id, options, .detached);
@@ -1038,7 +1046,7 @@ pub const Containers = struct {
             .{std.fmt.alt(id, .formatEscaped)},
             .{},
         );
-        return self.client.request(.{
+        return self.scope.request(.{
             .target = target.writer.buffered(),
             .method = .post,
             .expected_status = if (mode == .interactive) .switching_protocols else .ok,
@@ -1068,7 +1076,7 @@ pub const Containers = struct {
             .{std.fmt.alt(container_id, .formatEscaped)},
             .{},
         );
-        const allocator = self.client.allocator;
+        const allocator = self.scope.client.allocator;
         const payload = try std.json.Stringify.valueAlloc(allocator, .{
             .Cmd = options.command,
             .Env = options.environment,
@@ -1080,7 +1088,7 @@ pub const Containers = struct {
             .Tty = mode == .interactive,
         }, .{ .emit_null_optional_fields = false });
         defer allocator.free(payload);
-        return self.client.getJson(models.IDResponse, .{
+        return self.scope.getJson(models.IDResponse, .{
             .target = target.writer.buffered(),
             .method = .post,
             .expected_status = .created,
@@ -1092,7 +1100,7 @@ pub const Containers = struct {
 
     /// Inspects an exec ID without waiting for the command to finish.
     pub fn execStatus(self: Containers, id: []const u8, timeout: std.Io.Timeout) !ExecStatus {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
         const exec_id: std.Uri.Component = .{ .raw = id };
         try writeEndpointTarget(
@@ -1101,7 +1109,7 @@ pub const Containers = struct {
             .{std.fmt.alt(exec_id, .formatEscaped)},
             .{},
         );
-        const inspected = try self.client.getJson(struct {
+        const inspected = try self.scope.getJson(struct {
             Running: bool,
             ExitCode: ?i64 = null,
         }, .{
@@ -1128,7 +1136,7 @@ pub const Containers = struct {
         name_or_id: []const u8,
         options: TopOptions,
     ) !std.json.Parsed(models.ContainerTopResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -1138,7 +1146,7 @@ pub const Containers = struct {
             .{std.fmt.alt(id, .formatEscaped)},
             options,
         );
-        return self.client.getJson(models.ContainerTopResponse, .{
+        return self.scope.getJson(models.ContainerTopResponse, .{
             .target = target.writer.buffered(),
             .timeout = options.timeout,
         });
@@ -1152,7 +1160,7 @@ pub const Containers = struct {
         request: ContainerUpdateRequest,
         options: UpdateOptions,
     ) !std.json.Parsed(models.ContainerUpdateResponse) {
-        const allocator = self.client.allocator;
+        const allocator = self.scope.client.allocator;
         var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
 
@@ -1169,7 +1177,7 @@ pub const Containers = struct {
         });
         defer allocator.free(payload);
 
-        return self.client.getJson(models.ContainerUpdateResponse, .{
+        return self.scope.getJson(models.ContainerUpdateResponse, .{
             .target = target.writer.buffered(),
             .method = .post,
             .payload = payload,
@@ -1185,7 +1193,7 @@ pub const Containers = struct {
         name_or_id: []const u8,
         options: ChangesOptions,
     ) !std.json.Parsed([]const models.FilesystemChange) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -1195,7 +1203,7 @@ pub const Containers = struct {
             .{std.fmt.alt(id, .formatEscaped)},
             .{},
         );
-        return self.client.getJson([]const models.FilesystemChange, .{
+        return self.scope.getJson([]const models.FilesystemChange, .{
             .target = target.writer.buffered(),
             .timeout = options.timeout,
         });
@@ -1207,10 +1215,10 @@ pub const Containers = struct {
         name_or_id: []const u8,
         options: StatsOptions,
     ) !std.json.Parsed(Stats) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
         try writeStatsTarget(&target.writer, name_or_id, false, options.one_shot);
-        return self.client.getJson(Stats, .{
+        return self.scope.getJson(Stats, .{
             .target = target.writer.buffered(),
             .timeout = options.timeout,
         });
@@ -1224,12 +1232,12 @@ pub const Containers = struct {
         options: StatsStreamOptions,
         handler: anytype,
     ) !void {
-        const allocator = self.client.allocator;
+        const allocator = self.scope.client.allocator;
         var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
         try writeStatsTarget(&target.writer, name_or_id, true, null);
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .stream = true,
             .timeout = options.timeout,
@@ -1285,7 +1293,7 @@ pub const Containers = struct {
         name_or_id: []const u8,
         options: WaitOptions,
     ) !std.json.Parsed(models.ContainerWaitResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{ .raw = name_or_id };
@@ -1296,7 +1304,7 @@ pub const Containers = struct {
             .{ .condition = options.condition.wireValue() },
         );
 
-        return self.client.getJson(models.ContainerWaitResponse, .{
+        return self.scope.getJson(models.ContainerWaitResponse, .{
             .target = target.writer.buffered(),
             .method = .post,
             .timeout = options.timeout,
@@ -1304,7 +1312,7 @@ pub const Containers = struct {
     }
 
     pub fn stop(self: Containers, name_or_id: []const u8, options: StopOptions) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1318,7 +1326,7 @@ pub const Containers = struct {
             options,
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1330,7 +1338,7 @@ pub const Containers = struct {
     }
 
     pub fn pause(self: Containers, name_or_id: []const u8) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1344,7 +1352,7 @@ pub const Containers = struct {
             .{},
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1354,7 +1362,7 @@ pub const Containers = struct {
     }
 
     pub fn unpause(self: Containers, name_or_id: []const u8) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1368,7 +1376,7 @@ pub const Containers = struct {
             .{},
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1378,7 +1386,7 @@ pub const Containers = struct {
     }
 
     pub fn rename(self: Containers, name_or_id: []const u8, new_name: []const u8) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1392,7 +1400,7 @@ pub const Containers = struct {
             .{ .name = new_name },
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1402,7 +1410,7 @@ pub const Containers = struct {
     }
 
     pub fn kill(self: Containers, name_or_id: []const u8, options: KillOptions) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1416,7 +1424,7 @@ pub const Containers = struct {
             options,
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1426,7 +1434,7 @@ pub const Containers = struct {
     }
 
     pub fn restart(self: Containers, name_or_id: []const u8, options: RestartOptions) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1440,7 +1448,7 @@ pub const Containers = struct {
             options,
         );
 
-        var resp = try self.client.request(.{
+        var resp = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1451,7 +1459,7 @@ pub const Containers = struct {
     }
 
     pub fn remove(self: Containers, name_or_id: []const u8, options: RemoveOptions) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -1465,7 +1473,7 @@ pub const Containers = struct {
             options,
         );
 
-        var resp = try self.client.request(
+        var resp = try self.scope.request(
             .{
                 .target = target.writer.buffered(),
                 .versioned = true,
@@ -1477,16 +1485,16 @@ pub const Containers = struct {
     }
 
     pub fn prune(self: Containers, options: PruneOptions) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
-        const filters = try std.json.Stringify.valueAlloc(self.client.allocator, .{
+        const filters = try std.json.Stringify.valueAlloc(self.scope.client.allocator, .{
             .label = options.labels,
             .@"label!" = options.exclude_labels,
         }, .{
             .emit_null_optional_fields = false,
         });
-        defer self.client.allocator.free(filters);
+        defer self.scope.client.allocator.free(filters);
 
         try writeEndpointTarget(
             &target.writer,
@@ -1495,7 +1503,7 @@ pub const Containers = struct {
             .{ .filters = filters },
         );
 
-        return self.client.getJson(PruneResponse, .{
+        return self.scope.getJson(PruneResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -1624,7 +1632,9 @@ test "container top preserves process columns, encodes ps args, and reports miss
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     const empty = try containers.top("job", .{});
     defer empty.deinit();
     try std.testing.expectEqualStrings("CMD", empty.value.Titles.?[1]);
@@ -1644,7 +1654,7 @@ test "container top preserves process columns, encodes ps args, and reports miss
     try std.testing.expectEqualStrings("sh -c 'echo ok'", processes[1][1]);
 
     try std.testing.expectError(error.NotFound, containers.top("missing", .{}));
-    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 
@@ -1685,7 +1695,9 @@ test "container update submits partial settings and preserves daemon warnings an
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     const resources = try containers.update("job", .{
         .resources = .{ .PidsLimit = -1, .CpuShares = 512, .Memory = 268435456 },
     }, .{});
@@ -1701,7 +1713,7 @@ test "container update submits partial settings and preserves daemon warnings an
         .resources = .{ .CpuShares = 512 },
         .restart_policy = .{ .Name = "on-failure", .MaximumRetryCount = 0 },
     }, .{}));
-    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 
@@ -1735,7 +1747,9 @@ test "container changes returns writable layer paths and preserves daemon errors
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     const result = try containers.changes("job", .{});
     defer result.deinit();
     const expected = [_]models.FilesystemChange{
@@ -1750,7 +1764,7 @@ test "container changes returns writable layer paths and preserves daemon errors
     try std.testing.expectEqual(0, clean.value.len);
 
     try std.testing.expectError(error.NotFound, containers.changes("missing", .{}));
-    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 
@@ -1787,7 +1801,9 @@ test "container stats snapshots and bounded streams" {
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     const snapshot = try containers.stats("job", .{});
     defer snapshot.deinit();
     try std.testing.expectEqual(4096, snapshot.value.memory_stats.?.usage.?);
@@ -1795,7 +1811,7 @@ test "container stats snapshots and bounded streams" {
     defer one_shot.deinit();
     try std.testing.expectEqualStrings("job", one_shot.value.id.?);
     try std.testing.expectError(error.NotFound, containers.stats("missing", .{}));
-    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container", diagnostic.docker_error.?.message.?);
 
     const Handler = struct {
         count: usize = 0,
@@ -2223,7 +2239,9 @@ test "container export streams tar bytes and enforces the archive limit" {
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     var bytes: [archive.len]u8 = undefined;
     for ([_]ArchiveOptions{ .{}, .{ .max_archive_bytes = archive.len } }) |options| {
         var output: std.Io.Writer = .fixed(&bytes);
@@ -2247,7 +2265,7 @@ test "container export streams tar bytes and enforces the archive limit" {
         .{},
     ));
     try std.testing.expectEqual(0, output.buffered().len);
-    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 
@@ -2286,7 +2304,9 @@ test "container archive streams binary files and enforces limits" {
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &cases });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     var bytes: [2048]u8 = undefined;
     var output: std.Io.Writer = .fixed(&bytes);
     try containers.downloadArchive("job", path, &output, .{ .max_archive_bytes = bytes.len });
@@ -2340,7 +2360,7 @@ test "container archive streams binary files and enforces limits" {
         &output,
         options,
     ));
-    try std.testing.expectEqualStrings("missing path", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("missing path", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 
@@ -2578,7 +2598,7 @@ test "container exec interactive preserves prompt bytes and exchanges terminal i
     try std.testing.expectEqualStrings("bye\n", try session.reader().take(4));
     try std.testing.expectError(error.EndOfStream, session.reader().takeByte());
     try session.resize(.{ .rows = 24, .columns = 80 });
-    try std.testing.expectEqual(@as(i64, 7), try session.exitCode());
+    try std.testing.expectEqual(@as(i64, 7), try session.exitCode(null));
     try task.await(io);
 }
 
@@ -2711,8 +2731,9 @@ test "container attach surfaces daemon errors and rejects non-Docker streams" {
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &responses });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
-    try std.testing.expectError(error.NoAttachSource, containers.attach("job", .{ .stream = false }));
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     try std.testing.expectError(error.AttachStdinRequiresStream, containers.attach("job", .{
         .stream = false,
         .logs = true,
@@ -2723,7 +2744,10 @@ test "container attach surfaces daemon errors and rejects non-Docker streams" {
         .stderr = false,
     }));
     try std.testing.expectError(error.NotFound, containers.attach("missing", .{}));
-    try std.testing.expectEqualStrings("No such container", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container", diagnostic.docker_error.?.message.?);
+    const fresh = client.requestScope(&diagnostic).containers();
+    try std.testing.expectError(error.NoAttachSource, fresh.attach("job", .{ .stream = false }));
+    try std.testing.expect(diagnostic.docker_error == null);
     try std.testing.expectError(error.InvalidAttachContentType, containers.attach("job", .{}));
     try task.await(io);
 }
@@ -2845,7 +2869,9 @@ test "container exec detached returns an ID before inspection and preserves star
         .working_dir = "/tmp",
         .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } },
     };
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     const started = try containers.execDetached("job", options);
     defer started.deinit();
     try std.testing.expectEqualStrings("exec-id", started.value.Id);
@@ -2858,7 +2884,7 @@ test "container exec detached returns an ID before inspection and preserves star
     try std.testing.expectEqual(@as(?i64, 23), exited.exit_code);
 
     try std.testing.expectError(error.Conflict, containers.execDetached("job", options));
-    try std.testing.expectEqualStrings("container paused", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("container paused", diagnostic.docker_error.?.message.?);
     try task.await(io);
 }
 
@@ -3232,7 +3258,9 @@ test "container uploadArchive sends tar body, query options, and maps errors" {
     var task = try io.concurrent(serveRuntimeTest, .{ io, &listener, &cases });
     defer _ = task.cancel(io) catch {};
 
-    const containers = client.containers();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const containers = client.requestScope(&diagnostic).containers();
     try std.testing.expectError(
         error.InvalidContainerPath,
         containers.uploadArchive("job 1", "", &tar, .{}),
@@ -3252,24 +3280,24 @@ test "container uploadArchive sends tar body, query options, and maps errors" {
         error.UnexpectedHttpStatus,
         containers.uploadArchive("job 1", path, &tar, .{}),
     );
-    try std.testing.expectEqual(@import("dusty").Status.bad_request, client.last_error.?.status);
-    try std.testing.expectEqualStrings("not a directory", client.last_error.?.message.?);
+    try std.testing.expectEqual(@import("dusty").Status.bad_request, diagnostic.docker_error.?.status);
+    try std.testing.expectEqualStrings("not a directory", diagnostic.docker_error.?.message.?);
 
     try std.testing.expectError(
         error.UnexpectedHttpStatus,
         containers.uploadArchive("job 1", path, &tar, .{}),
     );
-    try std.testing.expectEqual(@import("dusty").Status.forbidden, client.last_error.?.status);
+    try std.testing.expectEqual(@import("dusty").Status.forbidden, diagnostic.docker_error.?.status);
     try std.testing.expectEqualStrings(
         "container rootfs is read-only",
-        client.last_error.?.message.?,
+        diagnostic.docker_error.?.message.?,
     );
 
     try std.testing.expectError(
         error.NotFound,
         containers.uploadArchive("job 1", path, &tar, .{}),
     );
-    try std.testing.expectEqualStrings("No such container: job 1", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("No such container: job 1", diagnostic.docker_error.?.message.?);
 
     try task.await(io);
 }

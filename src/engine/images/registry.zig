@@ -1,5 +1,5 @@
 const std = @import("std");
-const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("registry_endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
@@ -63,10 +63,10 @@ pub const ProgressEvent = struct {
 };
 
 pub const Registry = struct {
-    client: *Client,
+    scope: RequestScope,
 
     pub fn search(self: Registry, term: []const u8, options: SearchOptions) !std.json.Parsed([]const SearchResult) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
 
         defer target.deinit();
 
@@ -81,7 +81,7 @@ pub const Registry = struct {
             },
         );
 
-        return self.client.getJson(
+        return self.scope.getJson(
             []const SearchResult,
             .{
                 .target = target.writer.buffered(),
@@ -97,7 +97,7 @@ pub const Registry = struct {
         reference: []const u8,
         options: InspectOptions,
     ) !std.json.Parsed(models.DistributionInspect) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{ .raw = reference };
@@ -109,10 +109,10 @@ pub const Registry = struct {
             .{},
         );
 
-        const auth = try encodeAuth(self.client.allocator, options.auth);
-        defer self.client.allocator.free(auth);
+        const auth = try encodeAuth(self.scope.client.allocator, options.auth);
+        defer self.scope.client.allocator.free(auth);
 
-        return self.client.getJson(models.DistributionInspect, .{
+        return self.scope.getJson(models.DistributionInspect, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -127,7 +127,7 @@ pub const Registry = struct {
         options: PullOptions,
         progress: anytype,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -155,7 +155,7 @@ pub const Registry = struct {
         options: PushOptions,
         progress: anytype,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{ .raw = repository };
@@ -182,10 +182,10 @@ pub const Registry = struct {
         timeout: std.Io.Timeout,
         progress: anytype,
     ) !void {
-        const auth = try encodeAuth(self.client.allocator, auth_config);
-        defer self.client.allocator.free(auth);
+        const auth = try encodeAuth(self.scope.client.allocator, auth_config);
+        defer self.scope.client.allocator.free(auth);
 
-        var resp = try self.client.request(
+        var resp = try self.scope.request(
             .{
                 .target = target,
                 .versioned = true,
@@ -201,7 +201,7 @@ pub const Registry = struct {
         try progress_stream.consume(
             ProgressEvent,
             &resp,
-            self.client.allocator,
+            self.scope.client.allocator,
             error.RegistryOperationFailed,
             progress,
         );

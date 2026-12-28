@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
 const Endpoints = @import("local_endpoints.zig");
 const models = @import("../generated/models.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
@@ -56,7 +57,7 @@ pub const AttestationsOptions = struct {
 };
 
 pub const Local = struct {
-    client: *Client,
+    scope: RequestScope,
 
     pub fn list(self: Local, options: ListOptions) !std.json.Parsed([]const models.ImageSummary) {
         if ((options.identity orelse false) and
@@ -65,7 +66,7 @@ pub const Local = struct {
             return error.IdentityRequiresManifests;
         }
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -75,7 +76,7 @@ pub const Local = struct {
             options,
         );
 
-        return self.client.getJson(
+        return self.scope.getJson(
             []const models.ImageSummary,
             .{
                 .target = target.writer.buffered(),
@@ -97,7 +98,7 @@ pub const Local = struct {
             return error.ConflictingInspectOptions;
         }
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const id: std.Uri.Component = .{
@@ -111,7 +112,7 @@ pub const Local = struct {
             options,
         );
 
-        return self.client.getJson(
+        return self.scope.getJson(
             models.ImageInspect,
             .{
                 .target = target.writer.buffered(),
@@ -126,7 +127,7 @@ pub const Local = struct {
         self: Local,
         name_or_id: []const u8,
     ) !std.json.Parsed([]const models.ImageHistoryResponseItem) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -140,7 +141,7 @@ pub const Local = struct {
             .{},
         );
 
-        return self.client.getJson([]const models.ImageHistoryResponseItem, .{
+        return self.scope.getJson([]const models.ImageHistoryResponseItem, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -153,7 +154,7 @@ pub const Local = struct {
         name_or_id: []const u8,
         options: TagOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -167,7 +168,7 @@ pub const Local = struct {
             options,
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -181,7 +182,7 @@ pub const Local = struct {
         name_or_id: []const u8,
         options: RemoveOptions,
     ) !std.json.Parsed([]const models.ImageDeleteResponseItem) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -195,7 +196,7 @@ pub const Local = struct {
             options,
         );
 
-        return self.client.getJson([]const models.ImageDeleteResponseItem, .{
+        return self.scope.getJson([]const models.ImageDeleteResponseItem, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .delete,
@@ -207,7 +208,7 @@ pub const Local = struct {
         self: Local,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -217,7 +218,7 @@ pub const Local = struct {
             options,
         );
 
-        return self.client.getJson(PruneResponse, .{
+        return self.scope.getJson(PruneResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -230,7 +231,7 @@ pub const Local = struct {
         container: []const u8,
         options: CommitOptions,
     ) !std.json.Parsed(models.IDResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -251,7 +252,7 @@ pub const Local = struct {
         const payload: ?[]u8 =
             if (options.config) |config|
                 try std.json.Stringify.valueAlloc(
-                    self.client.allocator,
+                    self.scope.client.allocator,
                     config,
                     .{
                         .emit_null_optional_fields = false,
@@ -262,11 +263,11 @@ pub const Local = struct {
 
         defer {
             if (payload) |bytes| {
-                self.client.allocator.free(bytes);
+                self.scope.client.allocator.free(bytes);
             }
         }
 
-        return self.client.getJson(models.IDResponse, .{
+        return self.scope.getJson(models.IDResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,
@@ -285,7 +286,7 @@ pub const Local = struct {
         name_or_id: []const u8,
         options: AttestationsOptions,
     ) !std.json.Parsed([]const models.AttestationStatement) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const name: std.Uri.Component = .{
@@ -299,7 +300,7 @@ pub const Local = struct {
             options,
         );
 
-        return self.client.getJson([]const models.AttestationStatement, .{
+        return self.scope.getJson([]const models.AttestationStatement, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,

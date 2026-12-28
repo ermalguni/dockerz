@@ -186,14 +186,28 @@ The application decides where to get the bytes and how to merge file values with
 
 ### Engine errors, restart deadlines, and TLS
 
-Unexpected HTTP responses preserve their status and decoded Docker JSON message in `client.last_error`. Existing Zig status errors remain unchanged. `details_error` records failure to read or decode the error message.
+Use a caller-owned diagnostic when you need the HTTP status and Docker's message. The operation still returns its usual Zig error. If reading or decoding the error body fails, `details_error` preserves that failure alongside the HTTP status.
 
-Diagnostics belong to the client and expire at the start of the next `Client.request()` or when the client is deinitialized. Inspect them immediately in `catch`; do not overlap requests on one client.
+```zig
+var diagnostic: engine.RequestDiagnostic = .{};
+defer diagnostic.deinit();
+
+const inspected = client.requestScope(&diagnostic).containers().get(id) catch |err| {
+    if (diagnostic.docker_error) |details| {
+        if (details.message) |message| std.log.err("Docker inspect failed: {s}", .{message});
+    }
+    return err;
+};
+defer inspected.deinit();
+```
+
+Create a fresh scope for each operation. Starting another scope with the same diagnostic clears its previous message; other requests do not touch it. An interactive exec session does not retain the diagnostic used to open it. For subsequent session requests, pass an optional diagnostic to `session.exitCode(diagnostic)` or in `session.resize()` options. WebSocket handshake errors do not expose Docker's HTTP response through this API.
+
+Connect before sharing a client between tasks. Use an allocator that supports the calling tasks, give each overlapping operation its own diagnostic, and finish requests and close streams and sessions before deinitializing the client.
 
 `RestartOptions.timeout_seconds` controls Docker's stop grace period. `RestartOptions.timeout` independently controls the HTTP deadline and defaults to `.none`, matching stop operations.
 
 TCP transport uses HTTP when `tls` is null and HTTPS when it is configured. An empty TLS configuration uses system CA trust. Custom CAs and mutual-TLS client certificates are supported. TLS paths and directory handles are borrowed and must remain valid for the client's lifetime.
-
 With the pinned TLS dependency, use a DNS hostname matching the server certificate. An IP-SAN-only connection was observed to fail hostname validation. Server verification remains enabled by default.
 
 ### Configurable ownership labels

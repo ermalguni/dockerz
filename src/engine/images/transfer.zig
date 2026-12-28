@@ -1,5 +1,7 @@
 const std = @import("std");
 const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
+const RequestDiagnostic = @import("../client.zig").RequestDiagnostic;
 const Endpoints = @import("transfer_endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
 const models = @import("../generated/models.zig");
@@ -29,7 +31,7 @@ pub const SaveOptions = struct {
 };
 
 pub const Transfer = struct {
-    client: *Client,
+    scope: RequestScope,
 
     /// Loads a Docker image archive. The caller retains ownership of the archive bytes.
     /// Pass null to ignore progress, or a handler with onProgress(LoadEvent) !void.
@@ -61,13 +63,13 @@ pub const Transfer = struct {
         options: LoadOptions,
         progress: anytype,
     ) !void {
-        const allocator = self.client.allocator;
+        const allocator = self.scope.client.allocator;
         var target: std.Io.Writer.Allocating = .init(allocator);
         defer target.deinit();
 
         try writeEndpointTarget(&target.writer, Endpoints.Load, .{}, options);
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .method = .post,
             .payload = archive,
@@ -87,7 +89,7 @@ pub const Transfer = struct {
         destination: *std.Io.Writer,
         options: SaveOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
 
         defer target.deinit();
 
@@ -117,7 +119,7 @@ pub const Transfer = struct {
             return error.NoImageSelected;
         }
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
 
         defer target.deinit();
 
@@ -144,7 +146,7 @@ pub const Transfer = struct {
         destination: *std.Io.Writer,
         timeout: std.Io.Timeout,
     ) !void {
-        var resp = try self.client.request(
+        var resp = try self.scope.request(
             .{
                 .target = target,
                 .versioned = true,
@@ -208,7 +210,9 @@ test "image load uploads tar bytes and reports progress and daemon errors" {
         }
     };
     var handler: Handler = .{};
-    const transfer = client.images().transfer();
+    var diagnostic: RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const transfer = client.requestScope(&diagnostic).images().transfer();
     var source: std.Io.Reader = .fixed(archive);
     try transfer.loadReader(.{ .reader = &source }, .{
         .quiet = true,
@@ -222,7 +226,7 @@ test "image load uploads tar bytes and reports progress and daemon errors" {
     try std.testing.expectEqual(3, handler.events);
     try std.testing.expectError(error.ImageLoadFailed, transfer.load(archive, .{}, null));
     try std.testing.expectError(error.UnexpectedHttpStatus, transfer.load(archive, .{}, null));
-    try std.testing.expectEqualStrings("load unavailable", client.last_error.?.message.?);
+    try std.testing.expectEqualStrings("load unavailable", diagnostic.docker_error.?.message.?);
 
     source = .fixed(&(archive.* ++ "remaining".*));
     try client.images().builder().build(.{ .archive_reader = .{

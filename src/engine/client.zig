@@ -28,6 +28,19 @@ pub const DockerError = struct {
     }
 };
 
+/// Owns the decoded Docker message. Use a separate diagnostic for each
+/// overlapping operation. Do not copy it while it owns a message.
+pub const RequestDiagnostic = struct {
+    docker_error: ?DockerError = null,
+
+    pub fn deinit(self: *RequestDiagnostic) void {
+        if (self.docker_error) |*details| details.deinit();
+        self.* = .{};
+    }
+};
+
+/// Connect before issuing concurrent requests. Use an allocator that supports
+/// the calling tasks, and close all responses and sessions before deinit.
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -35,9 +48,6 @@ pub const Client = struct {
     transport: Transport,
     base_url: []const u8,
     negotiated_version: ?Version,
-    /// Owned by this client; invalidated at the start of the next request.
-    /// Requests on this client must not overlap.
-    last_error: ?DockerError = null,
 
     pub const BodyReader = dusty.FetchOptions.BodyReader;
 
@@ -104,32 +114,35 @@ pub const Client = struct {
         return client;
     }
 
-    pub fn connect(self: *Client) !void {
-        if (self.negotiated_version != null) {
-            return;
-        }
+    /// Bind an optional diagnostic for one Engine operation. Clears old details
+    /// even if the operation fails validation before issuing an HTTP request.
+    pub fn requestScope(self: *Client, diagnostic: ?*RequestDiagnostic) RequestScope {
+        if (diagnostic) |out| out.deinit();
+        return .{ .client = self, .diagnostic = diagnostic };
+    }
 
-        self.negotiated_version = try self.system().negotiateVersion();
+    pub fn connect(self: *Client) !void {
+        return self.requestScope(null).connect();
     }
 
     pub fn containers(self: *Client) @import("containers/root.zig").Containers {
-        return .{ .client = self };
+        return self.requestScope(null).containers();
     }
 
     pub fn images(self: *Client) @import("images/root.zig").Images {
-        return .{ .client = self };
+        return self.requestScope(null).images();
     }
 
     pub fn networks(self: *Client) @import("networks/root.zig").Networks {
-        return .{ .client = self };
+        return self.requestScope(null).networks();
     }
 
     pub fn volumes(self: *Client) @import("volumes/root.zig").Volumes {
-        return .{ .client = self };
+        return self.requestScope(null).volumes();
     }
 
     pub fn system(self: *Client) system_api.System {
-        return .{ .client = self };
+        return self.requestScope(null).system();
     }
 
     fn buildUrl(self: *Client, target: []const u8, versioned: bool) ![]u8 {
@@ -149,7 +162,6 @@ pub const Client = struct {
     }
 
     pub fn connectWebSocket(self: *Client, target: []const u8) !dusty.WebSocketClient {
-        self.clearLastError();
         const url = try self.buildUrl(target, true);
         defer self.allocator.free(url);
         return self.client.connectWebSocket(url, .{ .unix_socket_path = self.unixSocketPath() });
@@ -158,8 +170,7 @@ pub const Client = struct {
     pub const UpgradeProtocol = enum { tcp, h2c };
 
     pub fn request(self: *Client, options: RequestOptions) !dusty.ClientResponse {
-        if (options.upgrade_tcp) return self.requestUpgraded(options, .tcp, &.{});
-        return self.requestInternal(options, null, &.{});
+        return self.requestScope(null).request(options);
     }
 
     /// Requests an HTTP 101 upgrade. The caller owns the upgraded response.
@@ -169,10 +180,7 @@ pub const Client = struct {
         protocol: UpgradeProtocol,
         headers: []const http.Header,
     ) !dusty.ClientResponse {
-        var upgraded = options;
-        upgraded.expected_status = .switching_protocols;
-        upgraded.additional_expected_status = null;
-        return self.requestInternal(upgraded, protocol, headers);
+        return self.requestScope(null).requestUpgraded(options, protocol, headers);
     }
 
     fn requestInternal(
@@ -180,8 +188,9 @@ pub const Client = struct {
         options: RequestOptions,
         protocol: ?UpgradeProtocol,
         extra_headers: []const http.Header,
+        diagnostic: ?*RequestDiagnostic,
     ) !dusty.ClientResponse {
-        self.clearLastError();
+        if (diagnostic) |out| out.deinit();
         const url = try self.buildUrl(options.target, options.versioned);
         defer self.allocator.free(url);
 
@@ -247,13 +256,15 @@ pub const Client = struct {
             false;
 
         if (response.status() != options.expected_status and !matches_additional_status) {
-            self.last_error = .{ .status = response.status() };
-
-            if (self.readDockerMessage(&response)) |parsed| {
-                self.last_error.?.parsed = parsed;
-                self.last_error.?.message = parsed.value.message;
-            } else |err| {
-                self.last_error.?.details_error = err;
+            if (diagnostic) |out| {
+                var details: DockerError = .{ .status = response.status() };
+                if (self.readDockerMessage(&response)) |parsed| {
+                    details.parsed = parsed;
+                    details.message = parsed.value.message;
+                } else |err| {
+                    details.details_error = err;
+                }
+                out.docker_error = details;
             }
 
             return switch (response.status()) {
@@ -278,20 +289,7 @@ pub const Client = struct {
     }
 
     pub fn getJson(self: *Client, comptime T: type, options: RequestOptions) !std.json.Parsed(T) {
-        var response = try self.request(options);
-        defer response.deinit();
-
-        const body = try response.body() orelse return error.EmptyResponseBody;
-
-        return std.json.parseFromSlice(T, self.allocator, body, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
-    }
-
-    fn clearLastError(self: *Client) void {
-        if (self.last_error) |*details| details.deinit();
-        self.last_error = null;
+        return self.requestScope(null).getJson(T, options);
     }
 
     fn readDockerMessage(
@@ -320,12 +318,75 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Client) void {
-        self.clearLastError();
         self.client.deinit();
         self.allocator.free(self.base_url);
         self.transport.deinit(self.allocator);
 
         self.* = undefined;
+    }
+};
+
+/// A borrowed Engine view for one operation. The client and the optional
+/// diagnostic must outlive the operation. Streams do not retain the diagnostic.
+pub const RequestScope = struct {
+    client: *Client,
+    diagnostic: ?*RequestDiagnostic = null,
+
+    pub fn request(self: RequestScope, options: Client.RequestOptions) !dusty.ClientResponse {
+        if (options.upgrade_tcp) return self.requestUpgraded(options, .tcp, &.{});
+        return self.client.requestInternal(options, null, &.{}, self.diagnostic);
+    }
+
+    pub fn requestUpgraded(
+        self: RequestScope,
+        options: Client.RequestOptions,
+        protocol: Client.UpgradeProtocol,
+        headers: []const http.Header,
+    ) !dusty.ClientResponse {
+        var upgraded = options;
+        upgraded.expected_status = .switching_protocols;
+        upgraded.additional_expected_status = null;
+        return self.client.requestInternal(upgraded, protocol, headers, self.diagnostic);
+    }
+
+    pub fn getJson(
+        self: RequestScope,
+        comptime T: type,
+        options: Client.RequestOptions,
+    ) !std.json.Parsed(T) {
+        var response = try self.request(options);
+        defer response.deinit();
+
+        const body = try response.body() orelse return error.EmptyResponseBody;
+        return std.json.parseFromSlice(T, self.client.allocator, body, .{
+            .allocate = .alloc_always,
+            .ignore_unknown_fields = true,
+        });
+    }
+
+    pub fn connect(self: RequestScope) !void {
+        if (self.client.negotiated_version != null) return;
+        self.client.negotiated_version = try self.system().negotiateVersion();
+    }
+
+    pub fn containers(self: RequestScope) @import("containers/root.zig").Containers {
+        return .{ .scope = self };
+    }
+
+    pub fn images(self: RequestScope) @import("images/root.zig").Images {
+        return .{ .scope = self };
+    }
+
+    pub fn networks(self: RequestScope) @import("networks/root.zig").Networks {
+        return .{ .scope = self };
+    }
+
+    pub fn volumes(self: RequestScope) @import("volumes/root.zig").Volumes {
+        return .{ .scope = self };
+    }
+
+    pub fn system(self: RequestScope) system_api.System {
+        return .{ .scope = self };
     }
 };
 
@@ -512,13 +573,16 @@ test "Docker diagnostics survive response cleanup and clear before the next requ
         });
         defer client.deinit();
 
-        try std.testing.expectError(case.expected, client.request(.{
+        var diagnostic: RequestDiagnostic = .{};
+        defer diagnostic.deinit();
+        const scope = client.requestScope(&diagnostic);
+        try std.testing.expectError(case.expected, scope.request(.{
             .target = "/_ping",
             .versioned = false,
             .max_body_bytes = case.limit,
         }));
 
-        const details = client.last_error.?;
+        const details = diagnostic.docker_error.?;
 
         try std.testing.expectEqual(
             @backingInt(case.status),
@@ -540,8 +604,65 @@ test "Docker diagnostics survive response cleanup and clear before the next requ
 
         try std.testing.expectError(
             error.ApiVersionNotNegotiated,
-            client.request(.{ .target = "/_ping" }),
+            scope.request(.{ .target = "/_ping" }),
         );
-        try std.testing.expect(client.last_error == null);
+        try std.testing.expect(diagnostic.docker_error == null);
     }
+}
+
+fn pingWithDiagnostic(client: *Client, diagnostic: *RequestDiagnostic) !void {
+    return client.requestScope(diagnostic).system().ping();
+}
+
+test "Docker diagnostics remain independent during overlapping requests" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+
+    var client = try Client.init(std.testing.allocator, io, .{
+        .transport = .{ .tcp = .{
+            .host = "127.0.0.1",
+            .port = listener.socket.address.getPort(),
+        } },
+    });
+    defer client.deinit();
+
+    var first_diagnostic: RequestDiagnostic = .{};
+    defer first_diagnostic.deinit();
+    var second_diagnostic: RequestDiagnostic = .{};
+    defer second_diagnostic.deinit();
+
+    var first = try io.concurrent(pingWithDiagnostic, .{ &client, &first_diagnostic });
+    defer first.cancel(io) catch {};
+
+    const connection = try listener.accept(io);
+    defer connection.close(io);
+    var input: [4096]u8 = undefined;
+    var output: [1024]u8 = undefined;
+    var reader = connection.reader(io, &input);
+    var writer = connection.writer(io, &output);
+    var server = http.Server.init(&reader.interface, &writer.interface);
+    var request_head = try server.receiveHead();
+    try std.testing.expectEqualStrings("/_ping", request_head.head.target);
+
+    var second_server = try io.concurrent(servePing, .{
+        io, &listener, .conflict, "{\"message\":\"second request conflicted\"}",
+    });
+    defer second_server.cancel(io) catch {};
+
+    try std.testing.expectError(error.Conflict, pingWithDiagnostic(&client, &second_diagnostic));
+    try second_server.await(io);
+
+    try request_head.respond("{\"message\":\"first request was missing\"}", .{
+        .status = .not_found,
+        .keep_alive = false,
+    });
+    try std.testing.expectError(error.NotFound, first.await(io));
+
+    const first_error = first_diagnostic.docker_error orelse return error.TestUnexpectedResult;
+    const second_error = second_diagnostic.docker_error orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(dusty.Status.not_found, first_error.status);
+    try std.testing.expectEqual(dusty.Status.conflict, second_error.status);
+    try std.testing.expectEqualStrings("first request was missing", first_error.message.?);
+    try std.testing.expectEqualStrings("second request conflicted", second_error.message.?);
 }

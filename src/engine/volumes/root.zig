@@ -1,5 +1,5 @@
 const std = @import("std");
-const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
 const models = @import("../generated/models.zig");
 const Endpoints = @import("endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
@@ -61,13 +61,13 @@ pub const PruneResponse = struct {
 };
 
 pub const Volumes = struct {
-    client: *Client,
+    scope: RequestScope,
 
     pub fn list(
         self: Volumes,
         options: ListOptions,
     ) !std.json.Parsed(ListResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -77,7 +77,7 @@ pub const Volumes = struct {
             options,
         );
 
-        return self.client.getJson(ListResponse, .{
+        return self.scope.getJson(ListResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -89,7 +89,7 @@ pub const Volumes = struct {
         self: Volumes,
         name: []const u8,
     ) !std.json.Parsed(VolumeResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const volume: std.Uri.Component = .{
@@ -103,7 +103,7 @@ pub const Volumes = struct {
             .{},
         );
 
-        return self.client.getJson(VolumeResponse, .{
+        return self.scope.getJson(VolumeResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .get,
@@ -116,15 +116,15 @@ pub const Volumes = struct {
         request: CreateRequest,
     ) !std.json.Parsed(VolumeResponse) {
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             request,
             .{
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        return self.client.getJson(VolumeResponse, .{
+        return self.scope.getJson(VolumeResponse, .{
             .target = Endpoints.Create.path,
             .versioned = true,
             .method = .post,
@@ -140,7 +140,7 @@ pub const Volumes = struct {
         version: i64,
         spec: std.json.Value,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const volume: std.Uri.Component = .{
@@ -157,7 +157,7 @@ pub const Volumes = struct {
         );
 
         const payload = try std.json.Stringify.valueAlloc(
-            self.client.allocator,
+            self.scope.client.allocator,
             .{
                 .Spec = spec,
             },
@@ -165,9 +165,9 @@ pub const Volumes = struct {
                 .emit_null_optional_fields = false,
             },
         );
-        defer self.client.allocator.free(payload);
+        defer self.scope.client.allocator.free(payload);
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .put,
@@ -183,7 +183,7 @@ pub const Volumes = struct {
         name: []const u8,
         options: RemoveOptions,
     ) !void {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         const volume: std.Uri.Component = .{
@@ -197,7 +197,7 @@ pub const Volumes = struct {
             options,
         );
 
-        var response = try self.client.request(.{
+        var response = try self.scope.request(.{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .delete,
@@ -210,7 +210,7 @@ pub const Volumes = struct {
         self: Volumes,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
         defer target.deinit();
 
         try writeEndpointTarget(
@@ -220,7 +220,7 @@ pub const Volumes = struct {
             options,
         );
 
-        return self.client.getJson(PruneResponse, .{
+        return self.scope.getJson(PruneResponse, .{
             .target = target.writer.buffered(),
             .versioned = true,
             .method = .post,

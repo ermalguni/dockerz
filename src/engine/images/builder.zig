@@ -1,5 +1,6 @@
 const std = @import("std");
 const Client = @import("../client.zig").Client;
+const RequestScope = @import("../client.zig").RequestScope;
 const Endpoints = @import("builder_endpoints.zig");
 const writeEndpointTarget = @import("../http.zig").writeEndpointTarget;
 const progress_stream = @import("progress.zig");
@@ -82,11 +83,11 @@ pub const BuildEvent = struct {
 };
 
 pub const Builder = struct {
-    client: *Client,
+    scope: RequestScope,
 
     /// Opens a callback connection for a caller-provided HTTP/2 gRPC server.
     pub fn openSession(self: Builder, options: SessionOptions) !BuildKitSession {
-        return buildkit_session.open(self.client, options);
+        return buildkit_session.open(self.scope, options);
     }
 
     pub fn build(
@@ -100,7 +101,7 @@ pub const Builder = struct {
             try buildkit_session.validateId(id);
         }
 
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
 
         defer target.deinit();
 
@@ -118,17 +119,17 @@ pub const Builder = struct {
         }
 
         const reg_config: ?[]u8 = if (options.registry_config_json) |json|
-            try encodeRegistryConfig(self.client.allocator, json)
+            try encodeRegistryConfig(self.scope.client.allocator, json)
         else
             null;
 
         defer {
             if (reg_config) |encoded| {
-                self.client.allocator.free(encoded);
+                self.scope.client.allocator.free(encoded);
             }
         }
 
-        var resp = try self.client.request(
+        var resp = try self.scope.request(
             .{
                 .target = target.writer.buffered(),
                 .versioned = true,
@@ -147,14 +148,14 @@ pub const Builder = struct {
         );
         defer resp.deinit();
 
-        try progress_stream.consume(BuildEvent, &resp, self.client.allocator, error.BuildFailed, progress);
+        try progress_stream.consume(BuildEvent, &resp, self.scope.client.allocator, error.BuildFailed, progress);
     }
 
     pub fn prune(
         self: Builder,
         options: PruneOptions,
     ) !std.json.Parsed(PruneResponse) {
-        var target: std.Io.Writer.Allocating = .init(self.client.allocator);
+        var target: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
 
         defer target.deinit();
 
@@ -165,7 +166,7 @@ pub const Builder = struct {
             options,
         );
 
-        return try self.client.getJson(
+        return try self.scope.getJson(
             PruneResponse,
             .{
                 .target = target.writer.buffered(),
